@@ -10,6 +10,7 @@ and custom text messages with zero sudo and zero extra packages on 42 Le Havre.
 from __future__ import annotations
 
 import argparse
+import ast
 import configparser
 import ctypes
 import ctypes.util
@@ -24,6 +25,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence, Tuple
@@ -43,7 +45,7 @@ def _init_x11_threads() -> None:
 _init_x11_threads()
 
 
-VERSION = "2.1.0-42lh"
+VERSION = "2.2.0-42lh"
 DEFAULT_CONFIG_DIR = Path(
     os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
 ) / "pimp_my_lock"
@@ -372,6 +374,201 @@ def init_config_file(config_path: Path, overwrite: bool = False) -> bool:
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(DEFAULT_CONFIG_TEXT, encoding="utf-8")
     return True
+
+
+def _bool_str(val: bool) -> str:
+    return "true" if val else "false"
+
+
+def save_config(cfg: AppConfig, config_path: Optional[Path] = None) -> Path:
+    """Serialize AppConfig cleanly back to INI format."""
+    target = config_path or cfg.config_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    content = "\n".join([
+        "# pimp_my_lock configuration for 42 Le Havre",
+        "# Edit via `pimp_my_lock --gui` (or right-click the top-bar lock icon -> Settings).",
+        "",
+        "[media]",
+        f"path = {cfg.media.path}",
+        f"x = {cfg.media.x}",
+        f"y = {cfg.media.y}",
+        f"width = {cfg.media.width}",
+        f"height = {cfg.media.height}",
+        f"fit = {cfg.media.fit}",
+        f"opacity = {cfg.media.opacity:.2f}",
+        f"background = {cfg.media.background}",
+        f"border_radius = {cfg.media.border_radius}",
+        "",
+        "[video]",
+        f"mute = {_bool_str(cfg.video.mute)}",
+        f"volume = {cfg.video.volume}",
+        f"loop = {_bool_str(cfg.video.loop)}",
+        f"backend = {cfg.video.backend}",
+        "",
+        "[clock]",
+        f"enabled = {_bool_str(cfg.clock.enabled)}",
+        f"format = {cfg.clock.format}",
+        f"date_format = {cfg.clock.date_format}",
+        f"position = {cfg.clock.position}",
+        f"margin_x = {cfg.clock.margin_x}",
+        f"margin_y = {cfg.clock.margin_y}",
+        f"font = {cfg.clock.font}",
+        f"size = {cfg.clock.size}",
+        f"date_size = {cfg.clock.date_size}",
+        f"color = {cfg.clock.color}",
+        f"shadow = {_bool_str(cfg.clock.shadow)}",
+        "",
+        "[text]",
+        f"enabled = {_bool_str(cfg.text.enabled)}",
+        f"content = {cfg.text.content}",
+        f"position = {cfg.text.position}",
+        f"margin_x = {cfg.text.margin_x}",
+        f"margin_y = {cfg.text.margin_y}",
+        f"font = {cfg.text.font}",
+        f"size = {cfg.text.size}",
+        f"color = {cfg.text.color}",
+        f"shadow = {_bool_str(cfg.text.shadow)}",
+        "",
+        "[lock]",
+        f"command = {cfg.lock.command}",
+        f"window_name = {cfg.lock.window_name}",
+        f"startup_timeout = {cfg.lock.startup_timeout:g}",
+        f"keep_on_top = {_bool_str(cfg.lock.keep_on_top)}",
+        f"delay = {cfg.lock.delay:g}",
+        f"preview_seconds = {cfg.lock.preview_seconds:g}",
+        "",
+    ])
+    target.write_text(content, encoding="utf-8")
+    return target
+
+
+# ---------------------------------------------------------------------------
+# GNOME Keyboard Shortcut management (gsettings)
+# ---------------------------------------------------------------------------
+
+GNOME_MEDIA_KEYS_SCHEMA = "org.gnome.settings-daemon.plugins.media-keys"
+GNOME_CUSTOM_KB_SCHEMA = f"{GNOME_MEDIA_KEYS_SCHEMA}.custom-keybinding"
+GNOME_KEYBIND_PATH = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/pimp-my-lock/"
+GNOME_KEYBIND_PRESETS = [
+    ("Super + L", "<Super>l"),
+    ("Ctrl + Alt + L", "<Primary><Alt>l"),
+    ("Super + Shift + L", "<Super><Shift>l"),
+    ("Disabled", ""),
+]
+
+
+def parse_gvariant_str_list(raw: str) -> list[str]:
+    """Parse a gsettings GVariant string array like \"['a', 'b']\" or \"@as []\"."""
+    s = raw.strip()
+    if s.startswith("@as "):
+        s = s[4:].strip()
+    if not s or s == "[]":
+        return []
+    try:
+        parsed = ast.literal_eval(s)
+        if isinstance(parsed, (list, tuple)):
+            return [str(item) for item in parsed]
+    except (SyntaxError, ValueError):
+        pass
+    return []
+
+
+def format_gvariant_str_list(items: Sequence[str]) -> str:
+    """Format a Python string sequence into valid gsettings GVariant array syntax."""
+    if not items:
+        return "@as []"
+    return "[" + ", ".join(repr(str(x)) for x in items) + "]"
+
+
+def _gsettings_run(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["gsettings", *args],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+
+
+def get_gnome_keybind() -> str:
+    """Return currently configured GNOME shortcut binding for pimp_my_lock, or ''."""
+    if not shutil.which("gsettings"):
+        return ""
+    res = _gsettings_run("get", GNOME_MEDIA_KEYS_SCHEMA, "custom-keybindings")
+    if res.returncode != 0:
+        return ""
+    paths = parse_gvariant_str_list(res.stdout)
+    if GNOME_KEYBIND_PATH not in paths:
+        return ""
+    b_res = _gsettings_run("get", f"{GNOME_CUSTOM_KB_SCHEMA}:{GNOME_KEYBIND_PATH}", "binding")
+    if b_res.returncode != 0:
+        return ""
+    val = b_res.stdout.strip()
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        val = val[1:-1]
+    return val
+
+
+def set_gnome_keybind(binding: str, command: Optional[str] = None) -> Tuple[bool, str]:
+    """Bind a GNOME custom keyboard shortcut to pimp_my_lock (or disable if empty)."""
+    cleaned = binding.strip()
+    if not cleaned or cleaned.lower() in {"none", "off", "disabled"}:
+        return remove_gnome_keybind(restore_screensaver=True)
+
+    if not shutil.which("gsettings"):
+        return (False, "gsettings not found (not a GNOME desktop)")
+
+    cmd_path = command or str(Path.home() / ".local" / "bin" / "pimp_my_lock")
+    res = _gsettings_run("get", GNOME_MEDIA_KEYS_SCHEMA, "custom-keybindings")
+    if res.returncode != 0:
+        return (False, f"gsettings schema unavailable: {res.stderr.strip()}")
+
+    paths = parse_gvariant_str_list(res.stdout)
+    if GNOME_KEYBIND_PATH not in paths:
+        paths.append(GNOME_KEYBIND_PATH)
+        set_list = _gsettings_run("set", GNOME_MEDIA_KEYS_SCHEMA, "custom-keybindings", format_gvariant_str_list(paths))
+        if set_list.returncode != 0:
+            return (False, f"Failed to register custom keybinding: {set_list.stderr.strip()}")
+
+    schema_path = f"{GNOME_CUSTOM_KB_SCHEMA}:{GNOME_KEYBIND_PATH}"
+    for key, value in (("name", "Pimp My Lock"), ("command", cmd_path), ("binding", cleaned)):
+        r = _gsettings_run("set", schema_path, key, value)
+        if r.returncode != 0:
+            return (False, f"Failed to set {key}: {r.stderr.strip()}")
+
+    # Clear matching binding from GNOME's built-in screensaver shortcut so ours wins.
+    ss_res = _gsettings_run("get", GNOME_MEDIA_KEYS_SCHEMA, "screensaver")
+    if ss_res.returncode == 0:
+        ss_list = parse_gvariant_str_list(ss_res.stdout)
+        filtered = [b for b in ss_list if b.lower() != cleaned.lower()]
+        if len(filtered) != len(ss_list):
+            _gsettings_run("set", GNOME_MEDIA_KEYS_SCHEMA, "screensaver", format_gvariant_str_list(filtered))
+
+    return (True, f"Bound {cleaned} -> {cmd_path}")
+
+
+def remove_gnome_keybind(restore_screensaver: bool = True) -> Tuple[bool, str]:
+    """Remove pimp_my_lock's GNOME custom shortcut and optionally restore GNOME's screensaver key."""
+    if not shutil.which("gsettings"):
+        return (False, "gsettings not found")
+
+    res = _gsettings_run("get", GNOME_MEDIA_KEYS_SCHEMA, "custom-keybindings")
+    if res.returncode == 0:
+        paths = parse_gvariant_str_list(res.stdout)
+        if GNOME_KEYBIND_PATH in paths:
+            remaining = [p for p in paths if p != GNOME_KEYBIND_PATH]
+            _gsettings_run("set", GNOME_MEDIA_KEYS_SCHEMA, "custom-keybindings", format_gvariant_str_list(remaining))
+
+    schema_path = f"{GNOME_CUSTOM_KB_SCHEMA}:{GNOME_KEYBIND_PATH}"
+    for key in ("name", "command", "binding"):
+        _gsettings_run("reset", schema_path, key)
+
+    if restore_screensaver:
+        ss_res = _gsettings_run("get", GNOME_MEDIA_KEYS_SCHEMA, "screensaver")
+        if ss_res.returncode == 0 and not parse_gvariant_str_list(ss_res.stdout):
+            _gsettings_run("reset", GNOME_MEDIA_KEYS_SCHEMA, "screensaver")
+
+    return (True, "Removed pimp_my_lock GNOME keyboard shortcut")
 
 
 # ---------------------------------------------------------------------------
@@ -1999,6 +2196,9 @@ def run_check(cfg: AppConfig) -> int:
     ext_dir = Path.home() / ".local/share/gnome-shell/extensions/lockscreen@pimpmylock.sh"
     print(f"GNOME extension : {'installed' if ext_dir.is_dir() else 'not installed'} ({ext_dir})")
 
+    kb = get_gnome_keybind()
+    print(f"GNOME shortcut  : {kb if kb else '(not set)'}")
+
     if cfg.media.path:
         try:
             resolved = resolve_media_path(cfg.media.path, base_dir=cfg.config_path.parent)
@@ -2013,6 +2213,543 @@ def run_check(cfg: AppConfig) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Native GTK3 Settings GUI (`pimp_my_lock --gui`)
+# ---------------------------------------------------------------------------
+
+def run_settings_gui(cfg: AppConfig) -> int:
+    bundle = _import_gtk3()
+    if bundle is None:
+        print("[pimp_my_lock] GTK3 is not available for --gui; use --edit instead.", file=sys.stderr)
+        return 1
+
+    Gtk, Gdk, _GdkPixbuf, GLib, _Pango, _PangoCairo, _cairo, _ = bundle
+    init_config_file(cfg.config_path, overwrite=False)
+    cfg = load_config(cfg.config_path)
+
+    win = Gtk.Window(title="Pimp My Lock Settings")
+    win.set_default_size(640, 540)
+    win.set_border_width(0)
+    win.set_position(Gtk.WindowPosition.CENTER)
+
+    header = Gtk.HeaderBar()
+    header.set_show_close_button(True)
+    header.set_title("Pimp My Lock")
+    header.set_subtitle("42 Le Havre")
+    win.set_titlebar(header)
+
+    stack = Gtk.Stack()
+    stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+    stack.set_transition_duration(150)
+
+    switcher = Gtk.StackSwitcher()
+    switcher.set_stack(stack)
+    header.set_custom_title(switcher)
+
+    preview_btn = Gtk.Button(label="Preview")
+    preview_btn.set_tooltip_text("Preview overlay without locking")
+    save_btn = Gtk.Button(label="Save")
+    save_btn.get_style_context().add_class("suggested-action")
+    header.pack_start(preview_btn)
+    header.pack_end(save_btn)
+
+    root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+    win.add(root_box)
+
+    scroll = Gtk.ScrolledWindow()
+    scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    scroll.add(stack)
+    root_box.pack_start(scroll, True, True, 0)
+
+    footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    footer.set_margin_start(14)
+    footer.set_margin_end(14)
+    footer.set_margin_top(8)
+    footer.set_margin_bottom(10)
+    status_label = Gtk.Label(label=f"Config: {cfg.config_path}")
+    status_label.set_xalign(0.0)
+    status_label.set_ellipsize(3)
+    lock_now_btn = Gtk.Button(label="Lock Now")
+    footer.pack_start(status_label, True, True, 0)
+    footer.pack_end(lock_now_btn, False, False, 0)
+    root_box.pack_end(footer, False, False, 0)
+
+    def _set_status(msg: str) -> None:
+        status_label.set_text(msg)
+
+    def _make_grid() -> Any:
+        g = Gtk.Grid()
+        g.set_row_spacing(10)
+        g.set_column_spacing(12)
+        g.set_margin_start(18)
+        g.set_margin_end(18)
+        g.set_margin_top(16)
+        g.set_margin_bottom(16)
+        return g
+
+    def _row_label(text: str) -> Any:
+        lbl = Gtk.Label(label=text)
+        lbl.set_xalign(0.0)
+        return lbl
+
+    def _make_switch(active: bool) -> Any:
+        sw = Gtk.Switch()
+        sw.set_active(active)
+        sw.set_halign(Gtk.Align.START)
+        sw.set_valign(Gtk.Align.CENTER)
+        return sw
+
+    def _make_combo_entry(options: Sequence[str], value: str) -> Any:
+        cb = Gtk.ComboBoxText.new_with_entry()
+        for opt in options:
+            cb.append_text(opt)
+        cb.get_child().set_text(value)
+        cb.set_hexpand(True)
+        return cb
+
+    def _make_combo(options: Sequence[str], value: str) -> Any:
+        cb = Gtk.ComboBoxText()
+        active_idx = 0
+        for idx, opt in enumerate(options):
+            cb.append_text(opt)
+            if opt == value:
+                active_idx = idx
+        cb.set_active(active_idx)
+        cb.set_hexpand(True)
+        return cb
+
+    def _make_color_button(hex_color: str) -> Any:
+        btn = Gtk.ColorButton()
+        rgba = Gdk.RGBA()
+        if not rgba.parse(hex_color if hex_color and hex_color != "transparent" else "#FFFFFF"):
+            rgba.parse("#FFFFFF")
+        btn.set_rgba(rgba)
+        btn.set_halign(Gtk.Align.START)
+        return btn
+
+    def _color_btn_hex(btn: Any) -> str:
+        rgba = btn.get_rgba()
+        return f"#{int(round(rgba.red * 255)):02X}{int(round(rgba.green * 255)):02X}{int(round(rgba.blue * 255)):02X}"
+
+    # --- Tab 1: Media ---
+    media_grid = _make_grid()
+    row = 0
+
+    preset_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    btn_full = Gtk.Button(label="Fullscreen")
+    btn_center = Gtk.Button(label="Centered 30%")
+    btn_bottom = Gtk.Button(label="Bottom Sticker")
+    btn_clock_only = Gtk.Button(label="Clock Only")
+    for b in (btn_full, btn_center, btn_bottom, btn_clock_only):
+        preset_box.pack_start(b, True, True, 0)
+    media_grid.attach(_row_label("Presets"), 0, row, 1, 1)
+    media_grid.attach(preset_box, 1, row, 1, 1)
+    row += 1
+
+    path_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    media_entry = Gtk.Entry()
+    media_entry.set_text(cfg.media.path)
+    media_entry.set_placeholder_text("Image, GIF, video, or folder path...")
+    media_entry.set_hexpand(True)
+    btn_pick_file = Gtk.Button(label="File...")
+    btn_pick_dir = Gtk.Button(label="Folder...")
+    btn_clear_media = Gtk.Button(label="Clear")
+    path_box.pack_start(media_entry, True, True, 0)
+    path_box.pack_start(btn_pick_file, False, False, 0)
+    path_box.pack_start(btn_pick_dir, False, False, 0)
+    path_box.pack_start(btn_clear_media, False, False, 0)
+    media_grid.attach(_row_label("Media"), 0, row, 1, 1)
+    media_grid.attach(path_box, 1, row, 1, 1)
+    row += 1
+
+    pos_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    x_combo = _make_combo_entry(["left", "center", "right", "0", "50%"], cfg.media.x)
+    y_combo = _make_combo_entry(["top", "center", "bottom", "0", "50%"], cfg.media.y)
+    pos_box.pack_start(Gtk.Label(label="X:"), False, False, 0)
+    pos_box.pack_start(x_combo, True, True, 0)
+    pos_box.pack_start(Gtk.Label(label="Y:"), False, False, 0)
+    pos_box.pack_start(y_combo, True, True, 0)
+    media_grid.attach(_row_label("Position"), 0, row, 1, 1)
+    media_grid.attach(pos_box, 1, row, 1, 1)
+    row += 1
+
+    size_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    w_combo = _make_combo_entry(["100%", "50%", "30%", "20%", "auto"], cfg.media.width)
+    h_combo = _make_combo_entry(["100%", "50%", "30%", "auto"], cfg.media.height)
+    size_box.pack_start(Gtk.Label(label="W:"), False, False, 0)
+    size_box.pack_start(w_combo, True, True, 0)
+    size_box.pack_start(Gtk.Label(label="H:"), False, False, 0)
+    size_box.pack_start(h_combo, True, True, 0)
+    media_grid.attach(_row_label("Size"), 0, row, 1, 1)
+    media_grid.attach(size_box, 1, row, 1, 1)
+    row += 1
+
+    fit_combo = _make_combo(["cover", "contain", "stretch"], cfg.media.fit)
+    media_grid.attach(_row_label("Fit Mode"), 0, row, 1, 1)
+    media_grid.attach(fit_combo, 1, row, 1, 1)
+    row += 1
+
+    opacity_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.1, 1.0, 0.05)
+    opacity_scale.set_value(cfg.media.opacity)
+    opacity_scale.set_digits(2)
+    opacity_scale.set_hexpand(True)
+    media_grid.attach(_row_label("Opacity"), 0, row, 1, 1)
+    media_grid.attach(opacity_scale, 1, row, 1, 1)
+    row += 1
+
+    radius_spin = Gtk.SpinButton.new_with_range(0, 200, 2)
+    radius_spin.set_value(cfg.media.border_radius)
+    radius_spin.set_halign(Gtk.Align.START)
+    media_grid.attach(_row_label("Corner Radius (px)"), 0, row, 1, 1)
+    media_grid.attach(radius_spin, 1, row, 1, 1)
+    row += 1
+
+    bg_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    bg_transparent = Gtk.CheckButton(label="Transparent")
+    is_bg_trans = cfg.media.background.strip().lower() in {"", "transparent", "none"}
+    bg_transparent.set_active(is_bg_trans)
+    bg_color_btn = _make_color_button("#000000" if is_bg_trans else cfg.media.background)
+    bg_color_btn.set_sensitive(not is_bg_trans)
+    bg_transparent.connect("toggled", lambda cb: bg_color_btn.set_sensitive(not cb.get_active()))
+    bg_box.pack_start(bg_transparent, False, False, 0)
+    bg_box.pack_start(bg_color_btn, False, False, 0)
+    media_grid.attach(_row_label("Background"), 0, row, 1, 1)
+    media_grid.attach(bg_box, 1, row, 1, 1)
+
+    stack.add_titled(media_grid, "media", "Media")
+
+    # --- Tab 2: Video ---
+    video_grid = _make_grid()
+    mute_switch = _make_switch(cfg.video.mute)
+    vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 5)
+    vol_scale.set_value(cfg.video.volume)
+    vol_scale.set_digits(0)
+    vol_scale.set_hexpand(True)
+    vol_scale.set_sensitive(not cfg.video.mute)
+    mute_switch.connect("notify::active", lambda sw, _p: vol_scale.set_sensitive(not sw.get_active()))
+    loop_switch = _make_switch(cfg.video.loop)
+    backend_combo = _make_combo(["auto", "libvlc", "mpv", "cvlc"], cfg.video.backend)
+
+    video_grid.attach(_row_label("Mute Audio"), 0, 0, 1, 1)
+    video_grid.attach(mute_switch, 1, 0, 1, 1)
+    video_grid.attach(_row_label("Volume"), 0, 1, 1, 1)
+    video_grid.attach(vol_scale, 1, 1, 1, 1)
+    video_grid.attach(_row_label("Loop Video"), 0, 2, 1, 1)
+    video_grid.attach(loop_switch, 1, 2, 1, 1)
+    video_grid.attach(_row_label("Player Backend"), 0, 3, 1, 1)
+    video_grid.attach(backend_combo, 1, 3, 1, 1)
+
+    stack.add_titled(video_grid, "video", "Video")
+
+    # --- Tab 3: Clock & Text ---
+    hud_grid = _make_grid()
+    positions_ordered = [
+        "top-left", "top-center", "top-right",
+        "center",
+        "bottom-left", "bottom-center", "bottom-right",
+    ]
+    r = 0
+    clock_hdr = Gtk.Label()
+    clock_hdr.set_markup("<b>Clock Overlay</b>")
+    clock_hdr.set_xalign(0.0)
+    hud_grid.attach(clock_hdr, 0, r, 2, 1)
+    r += 1
+
+    clock_switch = _make_switch(cfg.clock.enabled)
+    clock_fmt_entry = Gtk.Entry()
+    clock_fmt_entry.set_text(cfg.clock.format)
+    clock_date_entry = Gtk.Entry()
+    clock_date_entry.set_text(cfg.clock.date_format)
+    clock_date_entry.set_placeholder_text("Optional, e.g. %A %d %B")
+    clock_pos_combo = _make_combo(positions_ordered, cfg.clock.position)
+    clock_size_spin = Gtk.SpinButton.new_with_range(12, 200, 2)
+    clock_size_spin.set_value(cfg.clock.size)
+    clock_color_btn = _make_color_button(cfg.clock.color)
+    clock_shadow_sw = _make_switch(cfg.clock.shadow)
+
+    clock_style_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    clock_style_box.pack_start(Gtk.Label(label="Size:"), False, False, 0)
+    clock_style_box.pack_start(clock_size_spin, False, False, 0)
+    clock_style_box.pack_start(clock_color_btn, False, False, 0)
+    clock_style_box.pack_start(Gtk.Label(label="Shadow:"), False, False, 0)
+    clock_style_box.pack_start(clock_shadow_sw, False, False, 0)
+
+    hud_grid.attach(_row_label("Show Clock"), 0, r, 1, 1)
+    hud_grid.attach(clock_switch, 1, r, 1, 1)
+    r += 1
+    hud_grid.attach(_row_label("Time Format"), 0, r, 1, 1)
+    hud_grid.attach(clock_fmt_entry, 1, r, 1, 1)
+    r += 1
+    hud_grid.attach(_row_label("Date Format"), 0, r, 1, 1)
+    hud_grid.attach(clock_date_entry, 1, r, 1, 1)
+    r += 1
+    hud_grid.attach(_row_label("Position"), 0, r, 1, 1)
+    hud_grid.attach(clock_pos_combo, 1, r, 1, 1)
+    r += 1
+    hud_grid.attach(_row_label("Style"), 0, r, 1, 1)
+    hud_grid.attach(clock_style_box, 1, r, 1, 1)
+    r += 1
+
+    sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+    sep.set_margin_top(6)
+    sep.set_margin_bottom(4)
+    hud_grid.attach(sep, 0, r, 2, 1)
+    r += 1
+
+    text_hdr = Gtk.Label()
+    text_hdr.set_markup("<b>Custom Message</b>")
+    text_hdr.set_xalign(0.0)
+    hud_grid.attach(text_hdr, 0, r, 2, 1)
+    r += 1
+
+    text_switch = _make_switch(cfg.text.enabled)
+    text_entry = Gtk.Entry()
+    text_entry.set_text(cfg.text.content)
+    text_entry.set_placeholder_text("e.g. Back in 5 min")
+    text_pos_combo = _make_combo(positions_ordered, cfg.text.position)
+    text_size_spin = Gtk.SpinButton.new_with_range(10, 120, 2)
+    text_size_spin.set_value(cfg.text.size)
+    text_color_btn = _make_color_button(cfg.text.color)
+    text_shadow_sw = _make_switch(cfg.text.shadow)
+
+    text_style_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    text_style_box.pack_start(Gtk.Label(label="Size:"), False, False, 0)
+    text_style_box.pack_start(text_size_spin, False, False, 0)
+    text_style_box.pack_start(text_color_btn, False, False, 0)
+    text_style_box.pack_start(Gtk.Label(label="Shadow:"), False, False, 0)
+    text_style_box.pack_start(text_shadow_sw, False, False, 0)
+
+    hud_grid.attach(_row_label("Show Message"), 0, r, 1, 1)
+    hud_grid.attach(text_switch, 1, r, 1, 1)
+    r += 1
+    hud_grid.attach(_row_label("Message"), 0, r, 1, 1)
+    hud_grid.attach(text_entry, 1, r, 1, 1)
+    r += 1
+    hud_grid.attach(_row_label("Position"), 0, r, 1, 1)
+    hud_grid.attach(text_pos_combo, 1, r, 1, 1)
+    r += 1
+    hud_grid.attach(_row_label("Style"), 0, r, 1, 1)
+    hud_grid.attach(text_style_box, 1, r, 1, 1)
+
+    stack.add_titled(hud_grid, "hud", "Clock & Text")
+
+    # --- Tab 4: Shortcut & Lock ---
+    lock_grid = _make_grid()
+    current_kb = get_gnome_keybind()
+    kb_combo = _make_combo_entry([val for _lbl, val in GNOME_KEYBIND_PRESETS if val] + ["Disabled"], current_kb or "Disabled")
+    kb_apply_btn = Gtk.Button(label="Apply")
+    kb_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    kb_box.pack_start(kb_combo, True, True, 0)
+    kb_box.pack_start(kb_apply_btn, False, False, 0)
+
+    kb_hint = Gtk.Label(label="Examples: <Super>l, <Primary><Alt>l, <Super><Shift>l, or Disabled")
+    kb_hint.set_xalign(0.0)
+    kb_hint.get_style_context().add_class("dim-label")
+
+    widget_hint = Gtk.Label(
+        label="Top-bar GNOME widget: Left-click = Lock | Middle-click = Preview | Right-click = Menu & Settings"
+    )
+    widget_hint.set_xalign(0.0)
+    widget_hint.set_line_wrap(True)
+
+    preview_spin = Gtk.SpinButton.new_with_range(1, 60, 1)
+    preview_spin.set_value(cfg.lock.preview_seconds)
+    preview_spin.set_halign(Gtk.Align.START)
+    keep_top_sw = _make_switch(cfg.lock.keep_on_top)
+    lock_cmd_entry = Gtk.Entry()
+    lock_cmd_entry.set_text(cfg.lock.command)
+    lock_cmd_entry.set_hexpand(True)
+
+    lock_grid.attach(_row_label("GNOME Keybind"), 0, 0, 1, 1)
+    lock_grid.attach(kb_box, 1, 0, 1, 1)
+    lock_grid.attach(kb_hint, 1, 1, 1, 1)
+    lock_grid.attach(_row_label("Top-bar Widget"), 0, 2, 1, 1)
+    lock_grid.attach(widget_hint, 1, 2, 1, 1)
+    lock_grid.attach(_row_label("Preview (sec)"), 0, 3, 1, 1)
+    lock_grid.attach(preview_spin, 1, 3, 1, 1)
+    lock_grid.attach(_row_label("Keep Above ft_lock"), 0, 4, 1, 1)
+    lock_grid.attach(keep_top_sw, 1, 4, 1, 1)
+    lock_grid.attach(_row_label("Lock Binary"), 0, 5, 1, 1)
+    lock_grid.attach(lock_cmd_entry, 1, 5, 1, 1)
+
+    stack.add_titled(lock_grid, "lock", "Shortcut & Lock")
+
+    # --- Helpers for presets, file choosers, reading UI state ---
+    def _apply_preset(x: str, y: str, w: str, h: str, fit: str, clear_media: bool = False, enable_clock: Optional[bool] = None) -> None:
+        if clear_media:
+            media_entry.set_text("")
+        x_combo.get_child().set_text(x)
+        y_combo.get_child().set_text(y)
+        w_combo.get_child().set_text(w)
+        h_combo.get_child().set_text(h)
+        for idx, opt in enumerate(["cover", "contain", "stretch"]):
+            if opt == fit:
+                fit_combo.set_active(idx)
+                break
+        if enable_clock is not None:
+            clock_switch.set_active(enable_clock)
+        _set_status("Preset applied (click Preview to test, Save to keep).")
+
+    btn_full.connect("clicked", lambda _b: _apply_preset("0", "0", "100%", "100%", "cover"))
+    btn_center.connect("clicked", lambda _b: _apply_preset("center", "center", "30%", "auto", "contain"))
+    btn_bottom.connect("clicked", lambda _b: _apply_preset("center", "bottom", "25%", "auto", "contain"))
+    btn_clock_only.connect("clicked", lambda _b: _apply_preset("center", "center", "30%", "auto", "contain", clear_media=True, enable_clock=True))
+    btn_clear_media.connect("clicked", lambda _b: media_entry.set_text(""))
+
+    def _pick_media(action: Any, title: str) -> None:
+        dlg = Gtk.FileChooserDialog(
+            title=title,
+            parent=win,
+            action=action,
+        )
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Open", Gtk.ResponseType.OK)
+        if action == Gtk.FileChooserAction.OPEN:
+            flt = Gtk.FileFilter()
+            flt.set_name("Images, GIFs & Videos")
+            for ext in sorted(ALL_MEDIA_EXTENSIONS):
+                flt.add_pattern(f"*{ext}")
+                flt.add_pattern(f"*{ext.upper()}")
+            dlg.add_filter(flt)
+            all_flt = Gtk.FileFilter()
+            all_flt.set_name("All Files")
+            all_flt.add_pattern("*")
+            dlg.add_filter(all_flt)
+        cur = media_entry.get_text().strip()
+        if cur:
+            p = Path(os.path.expanduser(cur))
+            if p.is_dir():
+                dlg.set_current_folder(str(p))
+            elif p.parent.is_dir():
+                dlg.set_current_folder(str(p.parent))
+        else:
+            pics = Path.home() / "Pictures"
+            if pics.is_dir():
+                dlg.set_current_folder(str(pics))
+        if dlg.run() == Gtk.ResponseType.OK:
+            chosen = dlg.get_filename()
+            if chosen:
+                media_entry.set_text(chosen)
+        dlg.destroy()
+
+    btn_pick_file.connect("clicked", lambda _b: _pick_media(Gtk.FileChooserAction.OPEN, "Choose Lockscreen Media"))
+    btn_pick_dir.connect("clicked", lambda _b: _pick_media(Gtk.FileChooserAction.SELECT_FOLDER, "Choose Random Media Folder"))
+
+    def _collect_config() -> AppConfig:
+        new_cfg = dataclasses.replace(
+            cfg,
+            media=dataclasses.replace(cfg.media),
+            video=dataclasses.replace(cfg.video),
+            clock=dataclasses.replace(cfg.clock),
+            text=dataclasses.replace(cfg.text),
+            lock=dataclasses.replace(cfg.lock),
+        )
+        new_cfg.media.path = media_entry.get_text().strip()
+        new_cfg.media.x = x_combo.get_child().get_text().strip() or "center"
+        new_cfg.media.y = y_combo.get_child().get_text().strip() or "center"
+        new_cfg.media.width = w_combo.get_child().get_text().strip() or "30%"
+        new_cfg.media.height = h_combo.get_child().get_text().strip() or "auto"
+        new_cfg.media.fit = fit_combo.get_active_text() or "contain"
+        new_cfg.media.opacity = round(float(opacity_scale.get_value()), 2)
+        new_cfg.media.border_radius = int(radius_spin.get_value())
+        new_cfg.media.background = "transparent" if bg_transparent.get_active() else _color_btn_hex(bg_color_btn)
+
+        new_cfg.video.mute = mute_switch.get_active()
+        new_cfg.video.volume = int(vol_scale.get_value())
+        new_cfg.video.loop = loop_switch.get_active()
+        new_cfg.video.backend = backend_combo.get_active_text() or "auto"
+
+        new_cfg.clock.enabled = clock_switch.get_active()
+        new_cfg.clock.format = clock_fmt_entry.get_text().strip() or "%H:%M"
+        new_cfg.clock.date_format = clock_date_entry.get_text().strip()
+        new_cfg.clock.position = clock_pos_combo.get_active_text() or "top-right"
+        new_cfg.clock.size = int(clock_size_spin.get_value())
+        new_cfg.clock.color = _color_btn_hex(clock_color_btn)
+        new_cfg.clock.shadow = clock_shadow_sw.get_active()
+
+        new_cfg.text.enabled = text_switch.get_active()
+        new_cfg.text.content = text_entry.get_text().strip()
+        new_cfg.text.position = text_pos_combo.get_active_text() or "bottom-center"
+        new_cfg.text.size = int(text_size_spin.get_value())
+        new_cfg.text.color = _color_btn_hex(text_color_btn)
+        new_cfg.text.shadow = text_shadow_sw.get_active()
+
+        new_cfg.lock.preview_seconds = float(preview_spin.get_value())
+        new_cfg.lock.keep_on_top = keep_top_sw.get_active()
+        new_cfg.lock.command = lock_cmd_entry.get_text().strip() or "/usr/share/42/ft_lock"
+
+        if not is_valid_pos_spec(new_cfg.media.x, "x"):
+            raise ValueError(f"Invalid X position: {new_cfg.media.x}")
+        if not is_valid_pos_spec(new_cfg.media.y, "y"):
+            raise ValueError(f"Invalid Y position: {new_cfg.media.y}")
+        if not is_valid_size_spec(new_cfg.media.width):
+            raise ValueError(f"Invalid width: {new_cfg.media.width}")
+        if not is_valid_size_spec(new_cfg.media.height):
+            raise ValueError(f"Invalid height: {new_cfg.media.height}")
+        return new_cfg
+
+    def _apply_keybind_from_ui() -> Tuple[bool, str]:
+        val = kb_combo.get_child().get_text().strip()
+        ok, msg = set_gnome_keybind("" if val.lower() == "disabled" else val)
+        _set_status(msg)
+        return (ok, msg)
+
+    kb_apply_btn.connect("clicked", lambda _b: _apply_keybind_from_ui())
+
+    def _on_save(_btn: Any) -> bool:
+        try:
+            new_cfg = _collect_config()
+            save_config(new_cfg, cfg.config_path)
+            val = kb_combo.get_child().get_text().strip()
+            wanted_kb = "" if val.lower() == "disabled" else val
+            if wanted_kb != get_gnome_keybind():
+                set_gnome_keybind(wanted_kb)
+            _set_status(f"Saved! ({cfg.config_path})")
+            return True
+        except Exception as exc:
+            _set_status(f"Error: {exc}")
+            return False
+
+    def _on_preview(_btn: Any) -> None:
+        try:
+            new_cfg = _collect_config()
+        except Exception as exc:
+            _set_status(f"Error: {exc}")
+            return
+        fd, tmp_name = tempfile.mkstemp(prefix="pimp_my_lock_preview_", suffix=".ini")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        save_config(new_cfg, tmp_path)
+        _set_status(f"Previewing for {int(new_cfg.lock.preview_seconds)}s...")
+        proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--config", str(tmp_path), "--preview"])
+
+        def _watch_preview() -> bool:
+            if proc.poll() is None:
+                return True
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            _set_status("Preview finished.")
+            return False
+
+        GLib.timeout_add(300, _watch_preview)
+
+    def _on_lock_now(_btn: Any) -> None:
+        if not _on_save(None):
+            return
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--config", str(cfg.config_path)])
+        Gtk.main_quit()
+
+    save_btn.connect("clicked", _on_save)
+    preview_btn.connect("clicked", _on_preview)
+    lock_now_btn.connect("clicked", _on_lock_now)
+    win.connect("destroy", Gtk.main_quit)
+
+    win.show_all()
+    Gtk.main()
+    return 0
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="pimp_my_lock",
@@ -2024,10 +2761,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("positional", nargs="*", metavar="ARG", help="[media [x y [width [height]]]]")
     p.add_argument("-c", "--config", type=Path, default=DEFAULT_CONFIG_PATH, help="Path to config.ini")
+    p.add_argument("--gui", "--settings", dest="gui", action="store_true", help="Open GTK3 settings window")
     p.add_argument("--preview", nargs="?", const=-1.0, type=float, metavar="SECONDS", help="Preview overlay without locking")
     p.add_argument("--check", action="store_true", help="Check workstation dependencies and config")
     p.add_argument("--init-config", action="store_true", help="Create default config.ini if missing")
     p.add_argument("--edit", action="store_true", help="Open config.ini in your editor")
+    p.add_argument("--set-keybind", metavar="BINDING", help="Set GNOME shortcut (e.g. '<Super>l' or 'disabled')")
+    p.add_argument("--unset-keybind", action="store_true", help="Remove GNOME shortcut and restore default screensaver key")
     p.add_argument("--media", help="Override media path or directory")
     p.add_argument("--x", help="Override X position (left, center, right, px, %%)")
     p.add_argument("--y", help="Override Y position (top, center, bottom, px, %%)")
@@ -2105,7 +2845,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or shutil.which("nano") or shutil.which("vim") or "vi"
         return subprocess.call([editor, str(args.config)])
 
+    if args.set_keybind is not None:
+        ok, msg = set_gnome_keybind(args.set_keybind)
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
+
+    if args.unset_keybind:
+        ok, msg = remove_gnome_keybind(restore_screensaver=True)
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
+
     cfg = load_config(args.config)
+    if args.gui:
+        return run_settings_gui(cfg)
     try:
         apply_cli_overrides(cfg, args)
     except ValueError as exc:

@@ -6,30 +6,44 @@ REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${HOME}/.local/bin"
 CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/pimp_my_lock"
 CONFIG_FILE="${CONFIG_DIR}/config.ini"
+APP_DIR="${HOME}/.local/share/applications"
+DESKTOP_FILE="${APP_DIR}/pimp-my-lock-settings.desktop"
 EXT_UUID="lockscreen@pimpmylock.sh"
 EXT_SRC="${REPO_DIR}/gnome-extension/${EXT_UUID}"
 EXT_DST="${HOME}/.local/share/gnome-shell/extensions/${EXT_UUID}"
 
 INSTALL_EXT=1
-for arg in "$@"; do
-    case "$arg" in
-        --no-extension) INSTALL_EXT=0 ;;
+INSTALL_KEYBIND=1
+KEYBIND="<Super>l"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --no-extension) INSTALL_EXT=0; shift ;;
+        --no-keybind) INSTALL_KEYBIND=0; shift ;;
+        --keybind)
+            if [[ $# -lt 2 ]]; then
+                echo "--keybind requires a value (e.g. '<Super>l' or '<Primary><Alt>l')" >&2
+                exit 2
+            fi
+            KEYBIND="$2"
+            shift 2
+            ;;
         -h|--help)
-            echo "Usage: ./install.sh [--no-extension]"
+            echo "Usage: ./install.sh [--no-extension] [--no-keybind] [--keybind '<Super>l']"
             exit 0
             ;;
         *)
-            echo "Unknown option: $arg" >&2
+            echo "Unknown option: $1" >&2
             exit 2
             ;;
     esac
 done
 
-echo "[1/4] Installing pimp_my_lock binary to ${BIN_DIR}/pimp_my_lock..."
+echo "[1/5] Installing pimp_my_lock to ${BIN_DIR}/pimp_my_lock..."
 mkdir -p "${BIN_DIR}"
 install -m 755 "${REPO_DIR}/src/pimp_my_lock.py" "${BIN_DIR}/pimp_my_lock"
 
-echo "[2/4] Setting up config at ${CONFIG_FILE}..."
+echo "[2/5] Setting up config at ${CONFIG_FILE} and desktop launcher..."
 mkdir -p "${CONFIG_DIR}"
 if [[ ! -f "${CONFIG_FILE}" ]]; then
     install -m 644 "${REPO_DIR}/config.example.ini" "${CONFIG_FILE}"
@@ -38,8 +52,21 @@ else
     echo "      Keeping existing config: ${CONFIG_FILE}"
 fi
 
+mkdir -p "${APP_DIR}"
+cat > "${DESKTOP_FILE}" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Pimp My Lock Settings
+Comment=Configure your 42 Le Havre lockscreen overlay
+Exec=${BIN_DIR}/pimp_my_lock --gui
+Icon=system-lock-screen
+Terminal=false
+Categories=Settings;DesktopSettings;
+EOF
+chmod 644 "${DESKTOP_FILE}"
+
 if [[ "${INSTALL_EXT}" -eq 1 ]]; then
-    echo "[3/4] Installing GNOME Shell lock button (${EXT_UUID})..."
+    echo "[3/5] Installing GNOME Shell top-bar widget (${EXT_UUID})..."
     mkdir -p "$(dirname -- "${EXT_DST}")"
     rm -rf "${EXT_DST}"
     cp -R "${EXT_SRC}" "${EXT_DST}"
@@ -48,6 +75,7 @@ if [[ "${INSTALL_EXT}" -eq 1 ]]; then
         if gnome-extensions enable "${EXT_UUID}" >/dev/null 2>&1; then
             gnome-extensions disable lockscreen@42network.org >/dev/null 2>&1 || true
             echo "      Enabled ${EXT_UUID} and disabled lockscreen@42network.org."
+            echo "      If updating an already-enabled widget, press Alt+F2, type 'r', Enter to reload."
         else
             echo "      Extension copied. GNOME Shell needs a reload before switching the lock button:"
             echo "        1) Press Alt+F2, type 'r', press Enter (X11 reload, keeps your apps open)"
@@ -57,19 +85,34 @@ if [[ "${INSTALL_EXT}" -eq 1 ]]; then
         echo "      gnome-extensions CLI not found; skipped automatic enable."
     fi
 else
-    echo "[3/4] Skipping GNOME Shell extension (--no-extension)."
+    echo "[3/5] Skipping GNOME Shell extension (--no-extension)."
 fi
 
-echo "[4/4] Running workstation check..."
+if [[ "${INSTALL_KEYBIND}" -eq 1 ]]; then
+    echo "[4/5] Configuring GNOME keyboard shortcut (${KEYBIND})..."
+    if "${BIN_DIR}/pimp_my_lock" --set-keybind "${KEYBIND}"; then
+        true
+    else
+        echo "      Skipped keybind setup (gsettings unavailable in this environment)."
+    fi
+else
+    echo "[4/5] Skipping GNOME keyboard shortcut (--no-keybind)."
+fi
+
+echo "[5/5] Running workstation check..."
 "${BIN_DIR}/pimp_my_lock" --check || true
 
 echo ""
-echo "Done! Next steps:"
-echo "  1) Edit your config:   ${BIN_DIR}/pimp_my_lock --edit"
-echo "  2) Preview safely:     ${BIN_DIR}/pimp_my_lock --preview"
-echo "  3) Lock screen:        ${BIN_DIR}/pimp_my_lock  (or click the top-bar lock icon)"
+echo "Done! Zero-CLI usage:"
+if [[ "${INSTALL_KEYBIND}" -eq 1 ]]; then
+    echo "  - Lock screen:      Left-click top-bar lock icon, or press ${KEYBIND}"
+else
+    echo "  - Lock screen:      Left-click top-bar lock icon"
+fi
+echo "  - Preview (5s):     Middle-click top-bar lock icon"
+echo "  - Settings GUI:     Right-click top-bar lock icon -> Settings... (or open 'Pimp My Lock Settings' from Activities)"
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
     echo ""
-    echo "Tip: add ~/.local/bin to your PATH so you can run 'pimp_my_lock' directly:"
+    echo "Optional (for CLI use): add ~/.local/bin to your PATH:"
     echo "  export PATH=\"\$HOME/.local/bin:\$PATH\""
 fi

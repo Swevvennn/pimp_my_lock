@@ -106,6 +106,53 @@ preview_seconds = 3
         with self.assertRaises(ValueError):
             pml.parse_hex_rgba("notacolor")
 
+    def test_save_config_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.ini"
+            orig = pml.AppConfig(config_path=cfg_path)
+            orig.media.path = "~/Pictures/wall.png"
+            orig.media.x = "0"
+            orig.media.y = "0"
+            orig.media.width = "100%"
+            orig.media.height = "100%"
+            orig.media.fit = "cover"
+            orig.media.opacity = 0.85
+            orig.media.background = "#102030"
+            orig.media.border_radius = 14
+            orig.video.mute = False
+            orig.video.volume = 65
+            orig.clock.enabled = True
+            orig.clock.format = "%H:%M:%S"
+            orig.text.enabled = True
+            orig.text.content = "mosmond@42lh"
+            pml.save_config(orig, cfg_path)
+
+            loaded = pml.load_config(cfg_path)
+            self.assertEqual(loaded.media.path, "~/Pictures/wall.png")
+            self.assertEqual((loaded.media.width, loaded.media.height, loaded.media.fit), ("100%", "100%", "cover"))
+            self.assertAlmostEqual(loaded.media.opacity, 0.85)
+            self.assertEqual(loaded.media.background, "#102030")
+            self.assertEqual(loaded.media.border_radius, 14)
+            self.assertFalse(loaded.video.mute)
+            self.assertEqual(loaded.video.volume, 65)
+            self.assertTrue(loaded.clock.enabled)
+            self.assertEqual(loaded.clock.format, "%H:%M:%S")
+            self.assertTrue(loaded.text.enabled)
+            self.assertEqual(loaded.text.content, "mosmond@42lh")
+
+    def test_gvariant_list_helpers(self) -> None:
+        self.assertEqual(pml.parse_gvariant_str_list("@as []"), [])
+        self.assertEqual(pml.parse_gvariant_str_list("[]"), [])
+        self.assertEqual(
+            pml.parse_gvariant_str_list("['/org/gnome/custom0/', '/org/gnome/pimp-my-lock/']"),
+            ["/org/gnome/custom0/", "/org/gnome/pimp-my-lock/"],
+        )
+        self.assertEqual(pml.format_gvariant_str_list([]), "@as []")
+        self.assertEqual(
+            pml.format_gvariant_str_list(["/a/", "/b/"]),
+            "['/a/', '/b/']",
+        )
+
     def test_xrandr_parsing(self) -> None:
         sample = """
 Screen 0: minimum 320 x 200, current 3840 x 1080, maximum 16384 x 16384

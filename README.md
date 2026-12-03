@@ -1,6 +1,6 @@
 # Pimp my lock (42 Le Havre edition)
 
-Configurable lockscreen overlay around `ft_lock`, forked from [jerem-ma/pimp_my_lock](https://github.com/jerem-ma/pimp_my_lock) and rebuilt to work **out of the box on 42 Le Havre workstations** with zero `sudo`, zero `apt`/`pip` installs, and under 50 KB of disk usage.
+Configurable lockscreen overlay around `ft_lock`, forked from [jerem-ma/pimp_my_lock](https://github.com/jerem-ma/pimp_my_lock) and rebuilt to work **out of the box on 42 Le Havre workstations** with zero `sudo`, zero `apt`/`pip` installs, a native GTK3 Settings GUI, a GNOME top-bar widget, and a keyboard shortcut.
 
 ![output1](https://user-images.githubusercontent.com/59874848/223180930-248129a1-7193-40f1-abc0-7383db35c83b.gif)
 
@@ -8,11 +8,13 @@ Configurable lockscreen overlay around `ft_lock`, forked from [jerem-ma/pimp_my_
 
 Upstream `v2` required `mpv`, `pqiv`, `mediainfo`, `wmctrl`, and `xdotool` (none of which are preinstalled on 42 Le Havre), and kept the GNOME lock button extension on 42 Paris's `/sgoinfre`.
 
-This fork replaces all external dependencies with libraries already present on 42 Le Havre Ubuntu 22.04 X11 stations:
+This fork uses only libraries already present on 42 Le Havre Ubuntu 22.04 X11 stations:
 - **Zero sudo, zero extra packages**: uses preinstalled `python3`, `GTK3 + Cairo + GdkPixbuf`, `libX11`, `libXfixes`, and `libvlc.so.5` (with automatic fallback to `Tkinter + PIL`, `mpv`, or `cvlc`).
-- **Config file**: clean INI file at `~/.config/pimp_my_lock/config.ini` (supports images, animated GIFs, videos, random media folder, position/size, fit mode, opacity, rounded corners, live clock, and custom message).
-- **Safe preview mode**: test your layout for 5 seconds with `pimp_my_lock --preview` without locking your screen.
-- **Included GNOME Shell 42 extension**: installs `lockscreen@pimpmylock.sh` mirroring 42 Le Havre's `lockscreen@42network.org` (with automatic fallback to `/usr/share/42/ft_lock`).
+- **Zero-CLI daily use**:
+  - **GNOME top-bar widget** (`lockscreen@pimpmylock.sh`): **Left-click** locks immediately, **Middle-click** runs a 5-second preview, **Right-click** opens a menu (Lock, Preview, Settings GUI, Open `config.ini`, Plain `ft_lock`).
+  - **Native GTK3 Settings GUI** (`pimp_my_lock --gui` or **"Pimp My Lock Settings"** in GNOME Activities): pick an image/GIF/video/folder, switch between Fullscreen / Centered / Bottom Sticker / Clock Only presets, drag opacity, configure clock & text, change shortcut, and preview with one click.
+  - **GNOME keyboard shortcut**: binds `Super + L` automatically (customizable in the Settings GUI or via `--keybind`).
+- **Config file**: clean INI file at `~/.config/pimp_my_lock/config.ini` kept in sync with the Settings GUI.
 - **100% click-through & campus-safe**: uses `libXfixes` empty input regions so keyboard/mouse always go straight to `ft_lock`, and removes upstream's synthetic `xdotool click 1` loop so 42's inactivity auto-logout stays untouched.
 
 ## Quick install (42 Le Havre)
@@ -23,108 +25,52 @@ cd pimp_my_lock
 ./install.sh
 ```
 
-After `./install.sh`, reload GNOME Shell on X11 so it picks up the new top-bar lock button (keeps all your open windows running):
+To use a different shortcut instead of `Super + L` (or skip the shortcut):
+
+```bash
+./install.sh --keybind '<Primary><Alt>l'
+./install.sh --no-keybind
+```
+
+After `./install.sh`, reload GNOME Shell on X11 so it picks up the top-bar widget (keeps all open windows running):
 1. Press `Alt + F2`, type `r`, and press `Enter`.
-2. Re-run `./install.sh` (or switch the extension manually):
-   ```bash
-   gnome-extensions enable lockscreen@pimpmylock.sh && gnome-extensions disable lockscreen@42network.org
-   ```
+2. Re-run `./install.sh` (or run `gnome-extensions enable lockscreen@pimpmylock.sh && gnome-extensions disable lockscreen@42network.org`).
 
-## Configure & preview
+## Using without CLI
 
-Open your config file:
+- **Lock**: left-click the lock icon in the top bar, or press `Super + L`.
+- **Preview (without locking)**: middle-click the top-bar lock icon, or right-click -> **Preview Lockscreen**.
+- **Configure**: right-click the top-bar lock icon -> **Settings...**, or press `Super` and open **Pimp My Lock Settings**.
+- **Fullscreen wallpaper**: in Settings -> **Media**, click the **Fullscreen** preset (`x = 0`, `y = 0`, `width = 100%`, `height = 100%`, `fit = cover`), pick your image/GIF/video, click **Preview**, then **Save**.
 
-```bash
-pimp_my_lock --edit
-# (or edit ~/.config/pimp_my_lock/config.ini directly)
-```
-
-Example `~/.config/pimp_my_lock/config.ini`:
-
-```ini
-[media]
-path = ~/Pictures/lock.gif
-x = center
-y = bottom
-width = 30%
-height = auto
-fit = contain
-opacity = 1.0
-background = transparent
-border_radius = 12
-
-[video]
-mute = true
-volume = 50
-loop = true
-backend = auto
-
-[clock]
-enabled = true
-format = %H:%M
-date_format = %A %d %B
-position = top-right
-margin_x = 40
-margin_y = 32
-font = Sans Bold
-size = 56
-date_size = 20
-color = #FFFFFF
-shadow = true
-
-[text]
-enabled = true
-content = Back in 5 min
-position = bottom-center
-margin_x = 40
-margin_y = 48
-font = Sans Bold
-size = 24
-color = #FFFFFF
-shadow = true
-```
-
-Preview your config safely for 5 seconds (does **not** lock your screen):
-
-```bash
-pimp_my_lock --preview
-```
-
-Then lock with the top-bar lock icon or by running:
-
-```bash
-pimp_my_lock
-```
-
-## CLI usage
+## CLI usage (optional)
 
 All upstream positional arguments still work and override `config.ini` for one-off locks:
 
 ```bash
-pimp_my_lock                                        # Use ~/.config/pimp_my_lock/config.ini
-pimp_my_lock ~/Pictures/cat.gif                     # Center, 30% width, auto height
-pimp_my_lock ~/Videos/loop.mp4 center bottom 40%    # Custom x, y, width
-pimp_my_lock ~/Pictures/wall.png 0 0 100% 100%      # Fullscreen
+pimp_my_lock                                        # Lock using ~/.config/pimp_my_lock/config.ini
+pimp_my_lock --gui                                  # Open GTK3 Settings window
 pimp_my_lock --preview 3                            # 3-second preview without locking
+pimp_my_lock ~/Pictures/wall.png 0 0 100% 100%      # Fullscreen override
 pimp_my_lock --clock --text "At lunch" --preview    # Quick flag overrides
-pimp_my_lock --check                                # Verify libraries, monitor, extension, config
-pimp_my_lock --edit                                 # Open config.ini in $EDITOR
+pimp_my_lock --set-keybind '<Primary><Alt>l'        # Change GNOME shortcut
+pimp_my_lock --check                                # Verify libraries, monitor, widget, shortcut, config
 ```
 
 Supported media formats:
 - **Images**: `.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, `.svg`, `.tif`, `.tiff`
 - **Animated**: `.gif` (true per-frame timing and alpha transparency)
 - **Videos**: `.mp4`, `.mkv`, `.webm`, `.mov`, `.avi`, `.m4v`, `.ogv`
-- **Random folder**: set `path = ~/Pictures/lockscreens` to pick a random supported file on every lock
+- **Random folder**: choose a folder to pick a random supported file on every lock
 
 ## Tips for `ft_lock`
 
-- If you use a fullscreen (`100% x 100%`) opaque image or video, it draws over `ft_lock`'s password field (you can still type your password and press `Enter` blindly). To keep `ft_lock`'s password prompt visible, either set `opacity = 0.85` or keep your media positioned around the center (e.g. `y = bottom` or `width = 30%`).
-- Always test new layouts with `pimp_my_lock --preview` first.
+- A fullscreen (`100% x 100%`) opaque image or video draws over `ft_lock`'s password box (you can still type your password and press `Enter` to unlock). Lower **Opacity** (e.g. `0.85`) or use a smaller overlay if you want to see `ft_lock`'s password field.
+- Always test new layouts with **Preview** first.
 
 ## Uninstall
 
-Restores 42 Le Havre's default `lockscreen@42network.org` button:
+Restores 42 Le Havre's default `lockscreen@42network.org` button and GNOME screensaver shortcut:
 
 ```bash
 ./uninstall.sh          # keeps ~/.config/pimp_my_lock/config.ini
