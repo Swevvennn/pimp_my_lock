@@ -1,0 +1,14 @@
+{
+    "name": "Pimp My Lock (42 Le Havre)",
+    "description": "Launch pimp_my_lock configurable lockscreen around ft_lock",
+    "url": "https://github.com/Swevvennn/pimp_my_lock",
+    "uuid": "lockscreen@pimpmylock.sh",
+    "shell-version": [
+        "40",
+        "41",
+        "42",
+        "43",
+        "44"
+    ],
+    "version": 2
+}
