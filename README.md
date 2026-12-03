@@ -43,15 +43,17 @@ After `./install.sh`, reload GNOME Shell on X11 so it picks up the top-bar widge
 - **Configure**: right-click the top-bar lock icon -> **Settings...**, or press `Super` and open **Pimp My Lock Settings**.
 - **Fullscreen wallpaper**: in Settings -> **Media**, click the **Fullscreen** preset (`x = 0`, `y = 0`, `width = 100%`, `height = 100%`, `fit = cover`), pick your image/GIF/video, click **Preview**, then **Save**.
 
-## CLI usage (optional)
+## CLI usage
 
-All upstream positional arguments still work and override `config.ini` for one-off locks:
+All CLI flags and upstream positional arguments work alongside the GUI and override `config.ini` for one-off locks:
 
 ```bash
 pimp_my_lock                                        # Lock using ~/.config/pimp_my_lock/config.ini
+pimp_my_lock --edit                                 # Edit ~/.config/pimp_my_lock/config.ini in $EDITOR
+pimp_my_lock --preview [seconds]                    # Preview without locking (default 5s)
 pimp_my_lock --gui                                  # Open GTK3 Settings window
-pimp_my_lock --preview 3                            # 3-second preview without locking
-pimp_my_lock ~/Pictures/wall.png 0 0 100% 100%      # Fullscreen override
+pimp_my_lock ~/Pictures/wall.png 0 0 100% 100%      # One-off fullscreen lock via CLI
+pimp_my_lock ~/Pictures/cat.gif center bottom 30%   # One-off positioned overlay
 pimp_my_lock --clock --text "At lunch" --preview    # Quick flag overrides
 pimp_my_lock --set-keybind '<Primary><Alt>l'        # Change GNOME shortcut
 pimp_my_lock --check                                # Verify libraries, monitor, widget, shortcut, config

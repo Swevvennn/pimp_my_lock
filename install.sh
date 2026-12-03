@@ -103,14 +103,14 @@ echo "[5/5] Running workstation check..."
 "${BIN_DIR}/pimp_my_lock" --check || true
 
 echo ""
-echo "Done! Zero-CLI usage:"
+echo "Done! Usage (GUI / widget / keybind or CLI):"
 if [[ "${INSTALL_KEYBIND}" -eq 1 ]]; then
-    echo "  - Lock screen:      Left-click top-bar lock icon, or press ${KEYBIND}"
+    echo "  - Lock screen:      Left-click top-bar icon, press ${KEYBIND}, or run pimp_my_lock"
 else
-    echo "  - Lock screen:      Left-click top-bar lock icon"
+    echo "  - Lock screen:      Left-click top-bar icon, or run pimp_my_lock"
 fi
-echo "  - Preview (5s):     Middle-click top-bar lock icon"
-echo "  - Settings GUI:     Right-click top-bar lock icon -> Settings... (or open 'Pimp My Lock Settings' from Activities)"
+echo "  - Preview (5s):     Middle-click top-bar icon, or run pimp_my_lock --preview"
+echo "  - Settings:         Right-click top-bar icon -> Settings..., or run pimp_my_lock --edit / --gui"
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
     echo ""
     echo "Optional (for CLI use): add ~/.local/bin to your PATH:"
