@@ -110,6 +110,7 @@ else
     echo "  - Lock screen:      Left-click top-bar icon, or run pimp_my_lock"
 fi
 echo "  - Preview (5s):     Middle-click top-bar icon, or run pimp_my_lock --preview"
+echo "  - Idle screen:      Right-click top-bar icon -> Idle Screen, or run pimp_my_lock --idle (Ctrl+C to exit)"
 echo "  - Settings:         Right-click top-bar icon -> Settings..., or run pimp_my_lock --edit / --gui"
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
     echo ""

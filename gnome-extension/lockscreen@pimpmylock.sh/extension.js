@@ -13,6 +13,7 @@ const PopupMenu = imports.ui.popupMenu;
 
 const FALLBACK_LOCK = '/usr/share/42/ft_lock';
 let debounceTimeout = null;
+let idleTimeout = null;
 
 function _findPimpMyLockBin() {
     let customBin = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'pimp_my_lock']);
@@ -66,6 +67,17 @@ function _runTool(args) {
     }
 }
 
+function _startIdleScreen() {
+    if (idleTimeout !== null) {
+        return;
+    }
+    idleTimeout = Mainloop.timeout_add(150, function() {
+        idleTimeout = null;
+        _runTool(['--idle']);
+        return false;
+    });
+}
+
 function _openConfigFile() {
     let configPath = GLib.build_filenamev([
         GLib.get_user_config_dir(),
@@ -94,6 +106,13 @@ class LockIndicator extends PanelMenu.Button {
         let previewItem = new PopupMenu.PopupMenuItem('Preview Lockscreen');
         previewItem.connect('activate', () => _runTool(['--preview']));
         this.menu.addMenuItem(previewItem);
+
+        let idleItem = new PopupMenu.PopupMenuItem('Idle Screen (Ctrl+C to exit)');
+        idleItem.connect('activate', () => {
+            this.menu.close(false);
+            _startIdleScreen();
+        });
+        this.menu.addMenuItem(idleItem);
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
@@ -154,6 +173,10 @@ class Extension {
         if (debounceTimeout !== null) {
             Mainloop.source_remove(debounceTimeout);
             debounceTimeout = null;
+        }
+        if (idleTimeout !== null) {
+            Mainloop.source_remove(idleTimeout);
+            idleTimeout = null;
         }
         if (this._indicator !== null) {
             this._indicator.destroy();

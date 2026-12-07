@@ -21,6 +21,7 @@ import math
 import os
 import random
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -45,7 +46,7 @@ def _init_x11_threads() -> None:
 _init_x11_threads()
 
 
-VERSION = "2.2.0-42lh"
+VERSION = "2.3.0-42lh"
 DEFAULT_CONFIG_DIR = Path(
     os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
 ) / "pimp_my_lock"
@@ -155,6 +156,24 @@ keep_on_top = true
 delay = 0.15
 # Default duration (seconds) for `pimp_my_lock --preview`
 preview_seconds = 5
+
+[idle]
+# Fullscreen idle screen mode (`pimp_my_lock --idle`):
+# keeps the session awake using standard GNOME/freedesktop/X11 inhibitors
+# and grabs all keyboard and mouse input except Ctrl+C.
+background = #0B0D12
+# Show your configured [media] overlay on top of the idle screen
+show_media = true
+# Show a live clock on the idle screen
+show_clock = true
+# Status message shown on the idle screen (e.g. "Laptop on HDMI")
+message = Idle mode active
+# Show live elapsed idle duration (HH:MM:SS)
+show_elapsed = true
+# Show bottom exit hint ("Keyboard & mouse locked | Press Ctrl+C to exit")
+show_hint = true
+# Interval in seconds for standard X11 screensaver reset (XResetScreenSaver)
+keep_awake_interval = 30
 """
 
 
@@ -222,12 +241,24 @@ class LockConfig:
 
 
 @dataclasses.dataclass
+class IdleConfig:
+    background: str = "#0B0D12"
+    show_media: bool = True
+    show_clock: bool = True
+    message: str = "Idle mode active"
+    show_elapsed: bool = True
+    show_hint: bool = True
+    keep_awake_interval: int = 30
+
+
+@dataclasses.dataclass
 class AppConfig:
     media: MediaConfig = dataclasses.field(default_factory=MediaConfig)
     video: VideoConfig = dataclasses.field(default_factory=VideoConfig)
     clock: ClockConfig = dataclasses.field(default_factory=ClockConfig)
     text: TextConfig = dataclasses.field(default_factory=TextConfig)
     lock: LockConfig = dataclasses.field(default_factory=LockConfig)
+    idle: IdleConfig = dataclasses.field(default_factory=IdleConfig)
     config_path: Path = DEFAULT_CONFIG_PATH
 
 
@@ -364,6 +395,18 @@ def load_config(config_path: Path) -> AppConfig:
         cfg.lock.delay = _parse_float(lk.get("delay", str(cfg.lock.delay)), 0.15, 0.0, 5.0)
         cfg.lock.preview_seconds = _parse_float(lk.get("preview_seconds", str(cfg.lock.preview_seconds)), 5.0, 1.0, 120.0)
 
+    if parser.has_section("idle"):
+        idl = parser["idle"]
+        cfg.idle.background = idl.get("background", cfg.idle.background).strip() or "#0B0D12"
+        cfg.idle.show_media = _parse_bool(idl.get("show_media", str(cfg.idle.show_media)), True)
+        cfg.idle.show_clock = _parse_bool(idl.get("show_clock", str(cfg.idle.show_clock)), True)
+        cfg.idle.message = idl.get("message", cfg.idle.message).strip()
+        cfg.idle.show_elapsed = _parse_bool(idl.get("show_elapsed", str(cfg.idle.show_elapsed)), True)
+        cfg.idle.show_hint = _parse_bool(idl.get("show_hint", str(cfg.idle.show_hint)), True)
+        cfg.idle.keep_awake_interval = _parse_int(
+            idl.get("keep_awake_interval", str(cfg.idle.keep_awake_interval)), 30, 5, 300
+        )
+
     return cfg
 
 
@@ -436,6 +479,15 @@ def save_config(cfg: AppConfig, config_path: Optional[Path] = None) -> Path:
         f"keep_on_top = {_bool_str(cfg.lock.keep_on_top)}",
         f"delay = {cfg.lock.delay:g}",
         f"preview_seconds = {cfg.lock.preview_seconds:g}",
+        "",
+        "[idle]",
+        f"background = {cfg.idle.background}",
+        f"show_media = {_bool_str(cfg.idle.show_media)}",
+        f"show_clock = {_bool_str(cfg.idle.show_clock)}",
+        f"message = {cfg.idle.message}",
+        f"show_elapsed = {_bool_str(cfg.idle.show_elapsed)}",
+        f"show_hint = {_bool_str(cfg.idle.show_hint)}",
+        f"keep_awake_interval = {cfg.idle.keep_awake_interval}",
         "",
     ])
     target.write_text(content, encoding="utf-8")
@@ -801,6 +853,90 @@ IS_VIEWABLE = 2
 PROP_MODE_REPLACE = 0
 SHAPE_INPUT = 2
 
+X_KEY_PRESS = 2
+X_KEY_RELEASE = 3
+X_BUTTON_PRESS = 4
+X_BUTTON_RELEASE = 5
+X_MOTION_NOTIFY = 6
+
+X_KEY_PRESS_MASK = 1 << 0
+X_KEY_RELEASE_MASK = 1 << 1
+X_BUTTON_PRESS_MASK = 1 << 2
+X_BUTTON_RELEASE_MASK = 1 << 3
+X_POINTER_MOTION_MASK = 1 << 6
+
+X_GRAB_SUCCESS = 0
+X_GRAB_MODE_ASYNC = 1
+X_CURRENT_TIME = 0
+
+X_SHIFT_MASK = 1 << 0
+X_LOCK_MASK = 1 << 1
+X_CONTROL_MASK = 1 << 2
+X_MOD1_MASK = 1 << 3
+X_MOD2_MASK = 1 << 4
+X_MOD4_MASK = 1 << 6
+# Ignore LockMask (CapsLock) and Mod2Mask (NumLock) so Ctrl+C works with either toggled on.
+X_SIGNIFICANT_MOD_MASK = X_SHIFT_MASK | X_CONTROL_MASK | X_MOD1_MASK | X_MOD4_MASK
+
+XK_C_LOWER = 0x0063
+XK_C_UPPER = 0x0043
+
+
+class XColor(ctypes.Structure):
+    _fields_ = [
+        ("pixel", ctypes.c_ulong),
+        ("red", ctypes.c_ushort),
+        ("green", ctypes.c_ushort),
+        ("blue", ctypes.c_ushort),
+        ("flags", ctypes.c_byte),
+        ("pad", ctypes.c_byte),
+    ]
+
+
+class XKeyEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("keycode", ctypes.c_uint),
+        ("same_screen", ctypes.c_int),
+    ]
+
+
+class XEvent(ctypes.Union):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("xkey", XKeyEvent),
+        ("pad", ctypes.c_long * 24),
+    ]
+
+
+def is_ctrl_c_event(event_type: int, state: int, keysym: int, fallback_keysym: int = 0) -> bool:
+    """Return True strictly for Ctrl+C KeyPress (tolerating CapsLock and NumLock only)."""
+    if event_type != X_KEY_PRESS:
+        return False
+    if (state & X_SIGNIFICANT_MOD_MASK) != X_CONTROL_MASK:
+        return False
+    return keysym in (XK_C_LOWER, XK_C_UPPER) or fallback_keysym in (XK_C_LOWER, XK_C_UPPER)
+
+
+def format_elapsed(seconds: float) -> str:
+    """Format an elapsed duration in seconds as HH:MM:SS."""
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
 
 class XSetWindowAttributes(ctypes.Structure):
     _fields_ = [
@@ -933,6 +1069,8 @@ class X11Helper:
         lib.XMapRaised.restype = ctypes.c_int
         lib.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
         lib.XRaiseWindow.restype = ctypes.c_int
+        lib.XRestackWindows.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.c_int]
+        lib.XRestackWindows.restype = ctypes.c_int
         lib.XMoveResizeWindow.argtypes = [
             ctypes.c_void_p, ctypes.c_ulong,
             ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint,
@@ -971,6 +1109,49 @@ class X11Helper:
         lib.XFlush.restype = ctypes.c_int
         lib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
         lib.XSync.restype = ctypes.c_int
+        lib.XConnectionNumber.argtypes = [ctypes.c_void_p]
+        lib.XConnectionNumber.restype = ctypes.c_int
+        lib.XPending.argtypes = [ctypes.c_void_p]
+        lib.XPending.restype = ctypes.c_int
+        lib.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.POINTER(XEvent)]
+        lib.XNextEvent.restype = ctypes.c_int
+        lib.XLookupKeysym.argtypes = [ctypes.POINTER(XKeyEvent), ctypes.c_int]
+        lib.XLookupKeysym.restype = ctypes.c_ulong
+        self._has_xkb = hasattr(lib, "XkbKeycodeToKeysym")
+        if self._has_xkb:
+            lib.XkbKeycodeToKeysym.argtypes = [ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_int, ctypes.c_int]
+            lib.XkbKeycodeToKeysym.restype = ctypes.c_ulong
+        lib.XGrabKeyboard.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_ulong,
+        ]
+        lib.XGrabKeyboard.restype = ctypes.c_int
+        lib.XUngrabKeyboard.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        lib.XUngrabKeyboard.restype = ctypes.c_int
+        lib.XGrabPointer.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_uint,
+            ctypes.c_int, ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+        ]
+        lib.XGrabPointer.restype = ctypes.c_int
+        lib.XUngrabPointer.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        lib.XUngrabPointer.restype = ctypes.c_int
+        lib.XCreateBitmapFromData.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p, ctypes.c_uint, ctypes.c_uint,
+        ]
+        lib.XCreateBitmapFromData.restype = ctypes.c_ulong
+        lib.XCreatePixmapCursor.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.POINTER(XColor), ctypes.POINTER(XColor), ctypes.c_uint, ctypes.c_uint,
+        ]
+        lib.XCreatePixmapCursor.restype = ctypes.c_ulong
+        lib.XFreePixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        lib.XFreePixmap.restype = ctypes.c_int
+        lib.XFreeCursor.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        lib.XFreeCursor.restype = ctypes.c_int
+        lib.XDefineCursor.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+        lib.XDefineCursor.restype = ctypes.c_int
+        lib.XResetScreenSaver.argtypes = [ctypes.c_void_p]
+        lib.XResetScreenSaver.restype = ctypes.c_int
 
     def close(self) -> None:
         if self.dpy:
@@ -1025,6 +1206,124 @@ class X11Helper:
         self.lib.XSync(self.dpy, 0)
         return int(wid)
 
+    def create_blank_cursor(self, drawable_wid: int) -> int:
+        """Create a 1x1 invisible X11 cursor."""
+        if not self.dpy or not drawable_wid:
+            return 0
+        pm = self.lib.XCreateBitmapFromData(self.dpy, drawable_wid, b"\x00", 1, 1)
+        if not pm:
+            return 0
+        black = XColor()
+        cursor = self.lib.XCreatePixmapCursor(
+            self.dpy, pm, pm, ctypes.byref(black), ctypes.byref(black), 0, 0
+        )
+        self.lib.XFreePixmap(self.dpy, pm)
+        return int(cursor)
+
+    def free_cursor(self, cursor: int) -> None:
+        if self.dpy and cursor:
+            self.lib.XFreeCursor(self.dpy, cursor)
+            self.lib.XFlush(self.dpy)
+
+    def create_idle_shield_window(self, bg_hex: str = "#0B0D12") -> Tuple[int, int]:
+        """Create a fullscreen override-redirect window that owns input and hides the cursor."""
+        size = self.get_screen_size() or (1920, 1080)
+        attrs = XSetWindowAttributes()
+        attrs.background_pixel = hex_to_x11_rgb(bg_hex)
+        attrs.border_pixel = 0
+        attrs.override_redirect = 1
+        attrs.event_mask = (
+            X_KEY_PRESS_MASK
+            | X_KEY_RELEASE_MASK
+            | X_BUTTON_PRESS_MASK
+            | X_BUTTON_RELEASE_MASK
+            | X_POINTER_MOTION_MASK
+        )
+        mask = CW_BACK_PIXEL | CW_BORDER_PIXEL | CW_OVERRIDE_REDIRECT | CW_EVENT_MASK
+        wid = self.lib.XCreateWindow(
+            self.dpy, self.root,
+            0, 0, max(1, int(size[0])), max(1, int(size[1])),
+            0, COPY_FROM_PARENT, INPUT_OUTPUT, None,
+            mask, ctypes.byref(attrs),
+        )
+        cursor = self.create_blank_cursor(wid)
+        if cursor:
+            self.lib.XDefineCursor(self.dpy, wid, cursor)
+        self.lib.XMapRaised(self.dpy, wid)
+        self.lib.XSync(self.dpy, 0)
+        return (int(wid), int(cursor))
+
+    def grab_all_inputs(self, wid: int, cursor: int = 0, timeout: float = 3.0) -> Tuple[bool, bool]:
+        """Exclusively grab keyboard and pointer onto `wid`, retrying briefly if GNOME menu is closing."""
+        if not self.dpy or not wid:
+            return (False, False)
+        pointer_mask = X_BUTTON_PRESS_MASK | X_BUTTON_RELEASE_MASK | X_POINTER_MOTION_MASK
+        kbd_ok = False
+        ptr_ok = False
+        deadline = time.monotonic() + max(0.05, timeout)
+        while True:
+            if not kbd_ok:
+                rc = self.lib.XGrabKeyboard(
+                    self.dpy, wid, 0, X_GRAB_MODE_ASYNC, X_GRAB_MODE_ASYNC, X_CURRENT_TIME
+                )
+                kbd_ok = (rc == X_GRAB_SUCCESS)
+            if not ptr_ok:
+                rc = self.lib.XGrabPointer(
+                    self.dpy, wid, 0, pointer_mask,
+                    X_GRAB_MODE_ASYNC, X_GRAB_MODE_ASYNC,
+                    wid, cursor, X_CURRENT_TIME,
+                )
+                ptr_ok = (rc == X_GRAB_SUCCESS)
+            self.lib.XSync(self.dpy, 0)
+            if kbd_ok and ptr_ok:
+                return (True, True)
+            if time.monotonic() >= deadline:
+                return (kbd_ok, ptr_ok)
+            time.sleep(0.05)
+
+    def ungrab_all_inputs(self) -> None:
+        """Release active keyboard and pointer grabs and discard queued idle events."""
+        if not self.dpy:
+            return
+        self._last_error = False
+        self.lib.XSync(self.dpy, 1)
+        self.lib.XUngrabPointer(self.dpy, X_CURRENT_TIME)
+        self.lib.XUngrabKeyboard(self.dpy, X_CURRENT_TIME)
+        self.lib.XSync(self.dpy, 0)
+
+    def connection_number(self) -> int:
+        if not self.dpy:
+            return -1
+        return int(self.lib.XConnectionNumber(self.dpy))
+
+    def drain_idle_events(self) -> bool:
+        """Drain queued X11 events while in idle mode. Returns True if Ctrl+C was pressed."""
+        if not self.dpy:
+            return False
+        ev = XEvent()
+        got_ctrl_c = False
+        while self.lib.XPending(self.dpy) > 0:
+            self.lib.XNextEvent(self.dpy, ctypes.byref(ev))
+            if ev.type == X_KEY_PRESS:
+                ks = int(self.lib.XLookupKeysym(ctypes.byref(ev.xkey), 0))
+                fb_ks = 0
+                if ks not in (XK_C_LOWER, XK_C_UPPER) and self._has_xkb:
+                    fb_ks = int(
+                        self.lib.XkbKeycodeToKeysym(
+                            self.dpy, ctypes.c_ubyte(ev.xkey.keycode & 0xFF), 0, 0
+                        )
+                    )
+                if is_ctrl_c_event(ev.type, ev.xkey.state, ks, fb_ks):
+                    got_ctrl_c = True
+        return got_ctrl_c
+
+    def reset_screensaver(self) -> None:
+        """Call standard X11 XResetScreenSaver without synthesizing any input events."""
+        if not self.dpy:
+            return
+        self.lib.XResetScreenSaver(self.dpy)
+        self.lib.XFlush(self.dpy)
+
     def move_resize(self, wid: int, x: int, y: int, width: int, height: int) -> None:
         if not self.dpy or not wid:
             return
@@ -1035,6 +1334,17 @@ class X11Helper:
         if not self.dpy or not wid:
             return
         self.lib.XRaiseWindow(self.dpy, wid)
+        self.lib.XFlush(self.dpy)
+
+    def restack_top_to_bottom(self, wids: Sequence[int]) -> None:
+        """Raise the first window and stack the remaining windows beneath it without flicker."""
+        valid = [int(w) for w in wids if w]
+        if not self.dpy or not valid:
+            return
+        self.lib.XRaiseWindow(self.dpy, valid[0])
+        if len(valid) > 1:
+            arr = (ctypes.c_ulong * len(valid))(*valid)
+            self.lib.XRestackWindows(self.dpy, arr, len(valid))
         self.lib.XFlush(self.dpy)
 
     def destroy_window(self, wid: int) -> None:
@@ -1387,6 +1697,220 @@ def draw_hud_on_cairo(
             text_cfg.color,
             text_cfg.shadow,
         )
+
+
+def draw_idle_hud_on_cairo(
+    cr: Any,
+    width: int,
+    height: int,
+    cfg: AppConfig,
+    elapsed_seconds: float,
+    has_media: bool,
+    cairo_mod: Any,
+    pango_mod: Any,
+    pangocairo_mod: Any,
+    now: Optional[datetime.datetime] = None,
+) -> None:
+    """Render the fullscreen idle screen HUD onto a Cairo surface."""
+    cr.set_operator(cairo_mod.OPERATOR_SOURCE)
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.0)
+    cr.paint()
+    cr.set_operator(cairo_mod.OPERATOR_OVER)
+
+    current = now or datetime.datetime.now()
+    idle_cfg = cfg.idle
+
+    def _make_layout(text: str, font_desc: str) -> Tuple[Any, float, float]:
+        layout = pangocairo_mod.create_layout(cr)
+        layout.set_font_description(pango_mod.FontDescription.from_string(font_desc))
+        layout.set_text(text, -1)
+        lw, lh = layout.get_pixel_size()
+        return (layout, float(lw), float(lh))
+
+    def _draw_status_pill(
+        center_x: float,
+        top_y: float,
+        parts: Sequence[Tuple[str, str, Tuple[float, float, float, float]]],
+        bg_rgba: Tuple[float, float, float, float],
+        border_rgba: Tuple[float, float, float, float],
+    ) -> float:
+        if not parts:
+            return 0.0
+        pad_x = 20.0
+        pad_y = 10.0
+        dot_radius = 4.5
+        dot_gap = 10.0
+        sep_gap = 12.0
+
+        rendered = []
+        max_h = 0.0
+        content_w = dot_radius * 2.0 + dot_gap
+        for idx, (txt, font_desc, rgba) in enumerate(parts):
+            layout, lw, lh = _make_layout(txt, font_desc)
+            rendered.append((layout, lw, lh, rgba))
+            content_w += lw
+            if idx < len(parts) - 1:
+                content_w += sep_gap * 2.0 + 1.0
+            max_h = max(max_h, lh)
+
+        pill_w = content_w + pad_x * 2.0
+        pill_h = max(36.0, max_h + pad_y * 2.0)
+        pill_x = center_x - pill_w / 2.0
+        pill_y = top_y
+
+        add_rounded_rect_path(cr, pill_x, pill_y, pill_w, pill_h, pill_h / 2.0)
+        cr.set_source_rgba(*bg_rgba)
+        cr.fill_preserve()
+        cr.set_source_rgba(*border_rgba)
+        cr.set_line_width(1.0)
+        cr.stroke()
+
+        cy = pill_y + pill_h / 2.0
+        cx = pill_x + pad_x + dot_radius
+        cr.set_source_rgba(0.29, 0.87, 0.50, 0.25)
+        cr.arc(cx, cy, dot_radius + 3.5, 0.0, 2.0 * math.pi)
+        cr.fill()
+        cr.set_source_rgba(0.29, 0.87, 0.50, 1.0)
+        cr.arc(cx, cy, dot_radius, 0.0, 2.0 * math.pi)
+        cr.fill()
+
+        cur_x = cx + dot_radius + dot_gap
+        for idx, (layout, lw, lh, rgba) in enumerate(rendered):
+            cr.set_source_rgba(*rgba)
+            cr.move_to(cur_x, cy - lh / 2.0)
+            pangocairo_mod.show_layout(cr, layout)
+            cur_x += lw
+            if idx < len(rendered) - 1:
+                sep_x = cur_x + sep_gap
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.18)
+                cr.set_line_width(1.0)
+                cr.move_to(sep_x, cy - max_h * 0.42)
+                cr.line_to(sep_x, cy + max_h * 0.42)
+                cr.stroke()
+                cur_x = sep_x + 1.0 + sep_gap
+        return pill_h
+
+    if not has_media:
+        try:
+            bg_rgba = parse_hex_rgba(idle_cfg.background) or (0.043, 0.051, 0.071, 1.0)
+        except ValueError:
+            bg_rgba = (0.043, 0.051, 0.071, 1.0)
+        cr.set_source_rgba(*bg_rgba)
+        cr.paint()
+
+        glow = cairo_mod.RadialGradient(
+            width * 0.5, height * 0.42, 10.0,
+            width * 0.5, height * 0.42, max(width, height) * 0.48,
+        )
+        glow.add_color_stop_rgba(0.0, 0.38, 0.65, 0.98, 0.09)
+        glow.add_color_stop_rgba(0.55, 0.25, 0.42, 0.72, 0.03)
+        glow.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
+        cr.set_source(glow)
+        cr.paint()
+
+        clock_layout = None
+        date_layout = None
+        clock_h = 0.0
+        date_h = 0.0
+        if idle_cfg.show_clock:
+            time_str = current.strftime(cfg.clock.format or "%H:%M")
+            date_fmt = cfg.clock.date_format or "%A %d %B"
+            date_str = current.strftime(date_fmt)
+            clock_layout = _make_layout(time_str, "Sans Bold 76")
+            clock_h = clock_layout[2]
+            if date_str:
+                date_layout = _make_layout(date_str, "Sans 18")
+                date_h = date_layout[2]
+
+        pill_parts: list[Tuple[str, str, Tuple[float, float, float, float]]] = []
+        if idle_cfg.message:
+            pill_parts.append((idle_cfg.message, "Sans Medium 13", (0.89, 0.91, 0.94, 1.0)))
+        if idle_cfg.show_elapsed:
+            pill_parts.append((format_elapsed(elapsed_seconds), "Monospace 13", (0.58, 0.64, 0.72, 1.0)))
+
+        block_h = 0.0
+        if clock_layout:
+            block_h += clock_h
+            if date_layout:
+                block_h += 8.0 + date_h
+        if pill_parts:
+            if block_h > 0.0:
+                block_h += 28.0
+            block_h += 42.0
+
+        cur_y = (height - block_h) / 2.0 - 14.0
+        if clock_layout:
+            layout, lw, lh = clock_layout
+            cr.set_source_rgba(0.96, 0.97, 0.98, 1.0)
+            cr.move_to((width - lw) / 2.0, cur_y)
+            pangocairo_mod.show_layout(cr, layout)
+            cur_y += lh
+            if date_layout:
+                cur_y += 8.0
+                d_layout, dlw, dlh = date_layout
+                cr.set_source_rgba(0.58, 0.64, 0.72, 0.92)
+                cr.move_to((width - dlw) / 2.0, cur_y)
+                pangocairo_mod.show_layout(cr, d_layout)
+                cur_y += dlh
+            if pill_parts:
+                cur_y += 28.0
+
+        if pill_parts:
+            _draw_status_pill(
+                width / 2.0,
+                cur_y,
+                pill_parts,
+                bg_rgba=(1.0, 1.0, 1.0, 0.055),
+                border_rgba=(1.0, 1.0, 1.0, 0.13),
+            )
+
+        if idle_cfg.show_hint:
+            hint_text = "Keyboard & mouse locked  |  Press Ctrl+C to exit"
+            h_layout, hlw, hlh = _make_layout(hint_text, "Sans 11")
+            cr.set_source_rgba(0.58, 0.64, 0.72, 0.72)
+            cr.move_to((width - hlw) / 2.0, height - hlh - 38.0)
+            pangocairo_mod.show_layout(cr, h_layout)
+    else:
+        if cfg.clock.enabled:
+            draw_hud_on_cairo(
+                cr, width, height, cfg.clock, TextConfig(enabled=False),
+                cairo_mod, pango_mod, pangocairo_mod, now=current,
+            )
+        elif idle_cfg.show_clock:
+            fallback_clock = ClockConfig(
+                enabled=True,
+                format=cfg.clock.format or "%H:%M",
+                date_format=cfg.clock.date_format or "%a %d %b",
+                position="top-right",
+                margin_x=40,
+                margin_y=32,
+                font="Sans Bold",
+                size=48,
+                date_size=16,
+                color="#FFFFFF",
+                shadow=True,
+            )
+            draw_hud_on_cairo(
+                cr, width, height, fallback_clock, TextConfig(enabled=False),
+                cairo_mod, pango_mod, pangocairo_mod, now=current,
+            )
+
+        pill_parts = []
+        if idle_cfg.message:
+            pill_parts.append((idle_cfg.message, "Sans Medium 12", (0.94, 0.96, 0.98, 1.0)))
+        if idle_cfg.show_elapsed:
+            pill_parts.append((format_elapsed(elapsed_seconds), "Monospace 12", (0.76, 0.81, 0.88, 1.0)))
+        if idle_cfg.show_hint:
+            pill_parts.append(("Ctrl+C to exit", "Sans 11", (0.64, 0.70, 0.78, 0.95)))
+
+        if pill_parts:
+            _draw_status_pill(
+                width / 2.0,
+                height - 78.0,
+                pill_parts,
+                bg_rgba=(0.043, 0.051, 0.071, 0.78),
+                border_rgba=(1.0, 1.0, 1.0, 0.16),
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1837,6 +2361,83 @@ def _build_gtk_hud_window(
     return (win, lambda: wid_holder[0], _cleanup)
 
 
+def _build_gtk_idle_hud_window(
+    gtk_bundle: Tuple[Any, ...],
+    x11: X11Helper,
+    monitor: Tuple[int, int, int, int],
+    cfg: AppConfig,
+    start_monotonic: float,
+    has_media: bool,
+) -> Tuple[Any, Callable[[], int], Callable[[], None]]:
+    Gtk, _Gdk, _GdkPixbuf, GLib, Pango, PangoCairo, cairo, _ = gtk_bundle
+    mx, my, mw, mh = monitor
+    wid_holder = [0]
+    timer_id = [None]
+
+    win = Gtk.Window(type=Gtk.WindowType.POPUP)
+    win.set_decorated(False)
+    win.set_skip_taskbar_hint(True)
+    win.set_skip_pager_hint(True)
+    win.set_accept_focus(False)
+    win.set_focus_on_map(False)
+    win.set_app_paintable(True)
+    visual = win.get_screen().get_rgba_visual()
+    if visual is not None:
+        win.set_visual(visual)
+    win.set_default_size(mw, mh)
+    win.resize(mw, mh)
+    win.move(mx, my)
+
+    area = Gtk.DrawingArea()
+    area.set_size_request(mw, mh)
+
+    def _on_draw(_widget: Any, cr: Any) -> bool:
+        elapsed = max(0.0, time.monotonic() - start_monotonic)
+        draw_idle_hud_on_cairo(
+            cr, mw, mh, cfg, elapsed, has_media, cairo, Pango, PangoCairo,
+        )
+        return False
+
+    area.connect("draw", _on_draw)
+    win.add(area)
+
+    def _on_realize(_widget: Any) -> None:
+        gdk_win = win.get_window()
+        if gdk_win is None:
+            return
+        gdk_win.set_override_redirect(True)
+        gdk_win.input_shape_combine_region(cairo.Region(), 0, 0)
+        gdk_win.move_resize(mx, my, mw, mh)
+        try:
+            wid = int(gdk_win.get_xid())
+            wid_holder[0] = wid
+            x11.set_click_through(wid)
+        except Exception:
+            pass
+
+    win.connect("realize", _on_realize)
+    win.show_all()
+    gdk_win = win.get_window()
+    if gdk_win is not None:
+        gdk_win.move_resize(mx, my, mw, mh)
+        gdk_win.raise_()
+
+    if cfg.idle.show_clock or cfg.idle.show_elapsed or cfg.clock.enabled:
+        def _tick_idle() -> bool:
+            area.queue_draw()
+            return True
+
+        timer_id[0] = GLib.timeout_add(1000, _tick_idle)
+
+    def _cleanup() -> None:
+        if timer_id[0] is not None:
+            GLib.source_remove(timer_id[0])
+            timer_id[0] = None
+        win.destroy()
+
+    return (win, lambda: wid_holder[0], _cleanup)
+
+
 def _run_tk_image_fallback(
     x11: X11Helper,
     media_path: Path,
@@ -2164,6 +2765,413 @@ def run_overlay(cfg: AppConfig, preview: bool = False, preview_seconds: Optional
 
 
 # ---------------------------------------------------------------------------
+# Idle Screen Mode (`pimp_my_lock --idle`): keep-awake + input grab (Ctrl+C only)
+# ---------------------------------------------------------------------------
+
+def _import_gio() -> Optional[Tuple[Any, Any]]:
+    try:
+        import gi
+
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio, GLib
+
+        return (Gio, GLib)
+    except Exception:
+        return None
+
+
+class IdleInhibitor:
+    """Inhibits desktop idle lock via standard GNOME, freedesktop, and CLI APIs."""
+
+    GNOME_INHIBIT_SUSPEND_AND_IDLE = 12  # 4 (suspend) | 8 (idle)
+
+    def __init__(self, reason: str = "pimp_my_lock idle screen") -> None:
+        self.reason = reason
+        self._bus: Any = None
+        self._glib: Any = None
+        self._gio: Any = None
+        self._gnome_cookie: Optional[int] = None
+        self._fdo_cookie: Optional[int] = None
+        self._fallback_proc: Optional[subprocess.Popen[bytes]] = None
+        self.active_backends: list[str] = []
+
+    def start(self, toplevel_xid: int = 0) -> list[str]:
+        self.active_backends = []
+        gio_bundle = _import_gio()
+        if gio_bundle is not None:
+            Gio, GLib = gio_bundle
+            self._gio = Gio
+            self._glib = GLib
+            try:
+                self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            except Exception:
+                self._bus = None
+
+            if self._bus is not None:
+                try:
+                    res = self._bus.call_sync(
+                        "org.gnome.SessionManager",
+                        "/org/gnome/SessionManager",
+                        "org.gnome.SessionManager",
+                        "Inhibit",
+                        GLib.Variant("(susu)", (
+                            "pimp_my_lock",
+                            int(toplevel_xid) & 0xFFFFFFFF,
+                            self.reason,
+                            self.GNOME_INHIBIT_SUSPEND_AND_IDLE,
+                        )),
+                        GLib.VariantType.new("(u)"),
+                        Gio.DBusCallFlags.NONE,
+                        2000,
+                        None,
+                    )
+                    self._gnome_cookie = int(res.unpack()[0])
+                    self.active_backends.append("gnome-session")
+                except Exception:
+                    self._gnome_cookie = None
+
+                try:
+                    res = self._bus.call_sync(
+                        "org.freedesktop.ScreenSaver",
+                        "/org/freedesktop/ScreenSaver",
+                        "org.freedesktop.ScreenSaver",
+                        "Inhibit",
+                        GLib.Variant("(ss)", ("pimp_my_lock", self.reason)),
+                        GLib.VariantType.new("(u)"),
+                        Gio.DBusCallFlags.NONE,
+                        2000,
+                        None,
+                    )
+                    self._fdo_cookie = int(res.unpack()[0])
+                    self.active_backends.append("freedesktop-screensaver")
+                except Exception:
+                    self._fdo_cookie = None
+
+        if not self.active_backends:
+            cmd = None
+            label = ""
+            if shutil.which("gnome-session-inhibit"):
+                cmd = [
+                    "gnome-session-inhibit",
+                    "--inhibit", "idle:suspend",
+                    "--reason", self.reason,
+                    "sleep", "infinity",
+                ]
+                label = "gnome-session-inhibit"
+            elif shutil.which("systemd-inhibit"):
+                cmd = [
+                    "systemd-inhibit",
+                    "--what=idle:sleep",
+                    "--who=pimp_my_lock",
+                    f"--why={self.reason}",
+                    "--mode=block",
+                    "sleep", "infinity",
+                ]
+                label = "systemd-inhibit"
+            if cmd is not None:
+                try:
+                    self._fallback_proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    self.active_backends.append(label)
+                except OSError:
+                    self._fallback_proc = None
+
+        return list(self.active_backends)
+
+    def stop(self) -> None:
+        if self._bus is not None and self._glib is not None:
+            GLib = self._glib
+            call_flags = self._gio.DBusCallFlags.NONE if self._gio is not None else 0
+            if self._gnome_cookie is not None:
+                try:
+                    self._bus.call_sync(
+                        "org.gnome.SessionManager",
+                        "/org/gnome/SessionManager",
+                        "org.gnome.SessionManager",
+                        "Uninhibit",
+                        GLib.Variant("(u)", (self._gnome_cookie,)),
+                        None,
+                        call_flags,
+                        1500,
+                        None,
+                    )
+                except Exception:
+                    pass
+                self._gnome_cookie = None
+
+            if self._fdo_cookie is not None:
+                try:
+                    self._bus.call_sync(
+                        "org.freedesktop.ScreenSaver",
+                        "/org/freedesktop/ScreenSaver",
+                        "org.freedesktop.ScreenSaver",
+                        "UnInhibit",
+                        GLib.Variant("(u)", (self._fdo_cookie,)),
+                        None,
+                        call_flags,
+                        1500,
+                        None,
+                    )
+                except Exception:
+                    pass
+                self._fdo_cookie = None
+
+        if self._fallback_proc is not None:
+            if self._fallback_proc.poll() is None:
+                self._fallback_proc.terminate()
+                try:
+                    self._fallback_proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self._fallback_proc.kill()
+            self._fallback_proc = None
+        self.active_backends = []
+
+
+def run_idle_screen(
+    cfg: AppConfig,
+    x11_factory: Callable[[], Any] = X11Helper,
+    inhibitor_factory: Callable[[str], Any] = IdleInhibitor,
+    gtk_importer: Callable[[], Any] = _import_gtk3,
+) -> int:
+    """Run fullscreen idle screen: inhibits session idle lock and blocks all input except Ctrl+C."""
+    lock_fh = acquire_instance_lock()
+    if lock_fh is None:
+        print("[pimp_my_lock] Another instance is already running.", file=sys.stderr)
+        return 0
+
+    media_path: Optional[Path] = None
+    if cfg.idle.show_media and cfg.media.path:
+        try:
+            media_path = resolve_media_path(cfg.media.path, base_dir=cfg.config_path.parent)
+        except FileNotFoundError as exc:
+            print(f"[pimp_my_lock] {exc}; showing idle screen without media.", file=sys.stderr)
+            media_path = None
+
+    try:
+        x11 = x11_factory()
+    except Exception as exc:
+        print(f"[pimp_my_lock] X11 init failed ({exc})", file=sys.stderr)
+        try:
+            lock_fh.close()
+        except OSError:
+            pass
+        return 1
+
+    start_mono = time.monotonic()
+    shield_wid = 0
+    blank_cursor = 0
+    grabbed = False
+    inhibitor = inhibitor_factory(cfg.idle.message or "pimp_my_lock idle screen")
+
+    try:
+        monitor = get_primary_monitor(x11)
+        shield_wid, blank_cursor = x11.create_idle_shield_window(cfg.idle.background)
+        kbd_ok, ptr_ok = x11.grab_all_inputs(shield_wid, blank_cursor, timeout=3.0)
+        if not (kbd_ok and ptr_ok):
+            if kbd_ok or ptr_ok:
+                x11.ungrab_all_inputs()
+            print(
+                f"[pimp_my_lock] Could not grab X11 inputs (keyboard={kbd_ok}, pointer={ptr_ok}). "
+                "Another grab may be active; aborting idle screen.",
+                file=sys.stderr,
+            )
+            return 1
+        grabbed = True
+
+        backends = inhibitor.start(toplevel_xid=shield_wid)
+        x11.reset_screensaver()
+        backends_label = ", ".join(backends + ["x11-screensaver"])
+        print(
+            f"[pimp_my_lock] Idle screen active (keep-awake: {backends_label}). "
+            "Keyboard & mouse blocked; press Ctrl+C to exit.",
+            flush=True,
+        )
+
+        stop_requested = [False]
+
+        def _handle_sig(_signum: int, _frame: Any) -> None:
+            stop_requested[0] = True
+
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGINT, _handle_sig)
+        signal.signal(signal.SIGTERM, _handle_sig)
+
+        keep_awake_every = max(5, int(cfg.idle.keep_awake_interval))
+        last_awake = [time.monotonic()]
+
+        def _poll_x11_and_keep_awake() -> bool:
+            if x11.drain_idle_events():
+                stop_requested[0] = True
+            now = time.monotonic()
+            if (now - last_awake[0]) >= keep_awake_every:
+                x11.reset_screensaver()
+                last_awake[0] = now
+            return not stop_requested[0]
+
+        media_kind = classify_media(media_path) if media_path else None
+        geom = (0, 0, 1, 1)
+        if media_path is not None:
+            if media_kind in {"image", "gif"}:
+                nat_size = probe_image_size(media_path)
+            else:
+                nat_size = probe_video_size_ffprobe(media_path)
+            geom = compute_geometry(
+                monitor, nat_size,
+                cfg.media.x, cfg.media.y, cfg.media.width, cfg.media.height,
+            )
+
+        gtk_bundle = gtk_importer()
+        video_player = None
+        gtk_cleanups: list[Callable[[], None]] = []
+        gtk_wid_getters: list[Callable[[], int]] = []
+        glib_sources: list[int] = []
+
+        try:
+            if media_path is not None and media_kind == "video":
+                video_player = start_video_player(x11, media_path, geom, monitor, cfg)
+
+            if gtk_bundle is not None:
+                Gtk, _Gdk, _GdkPixbuf, GLib, _Pango, _PangoCairo, _cairo, _ = gtk_bundle
+
+                if media_path is not None and media_kind in {"image", "gif"}:
+                    _w, get_wid, cleanup = _build_gtk_media_window(gtk_bundle, x11, media_path, geom, cfg)
+                    gtk_wid_getters.append(get_wid)
+                    gtk_cleanups.append(cleanup)
+
+                _hw, h_get_wid, h_cleanup = _build_gtk_idle_hud_window(
+                    gtk_bundle, x11, monitor, cfg, start_mono, has_media=(media_path is not None),
+                )
+                gtk_wid_getters.append(h_get_wid)
+                gtk_cleanups.append(h_cleanup)
+
+                def _restack() -> None:
+                    # Top-to-bottom: idle HUD -> image/GIF -> video -> shield
+                    stack_wids: list[int] = []
+                    for getter in reversed(gtk_wid_getters):
+                        w = getter()
+                        if w:
+                            stack_wids.append(w)
+                    if video_player is not None and getattr(video_player, "wid", 0):
+                        stack_wids.append(int(video_player.wid))
+                    if shield_wid:
+                        stack_wids.append(shield_wid)
+                    x11.restack_top_to_bottom(stack_wids)
+
+                _restack()
+                last_raise = [time.monotonic()]
+
+                x11_fd = x11.connection_number()
+                if x11_fd >= 0:
+                    def _on_x11_io(_source: Any, _cond: Any) -> bool:
+                        if not _poll_x11_and_keep_awake():
+                            Gtk.main_quit()
+                            return False
+                        return True
+
+                    glib_sources.append(GLib.io_add_watch(x11_fd, GLib.IO_IN, _on_x11_io))
+
+                def _glib_poll() -> bool:
+                    if not _poll_x11_and_keep_awake():
+                        Gtk.main_quit()
+                        return False
+                    if video_player is not None:
+                        video_player.tick()
+                    now = time.monotonic()
+                    if cfg.lock.keep_on_top and (now - last_raise[0]) >= 0.5:
+                        _restack()
+                        last_raise[0] = now
+                    return True
+
+                glib_sources.append(GLib.timeout_add(150, _glib_poll))
+                try:
+                    def _on_unix_sig() -> bool:
+                        stop_requested[0] = True
+                        Gtk.main_quit()
+                        return False
+
+                    glib_sources.append(GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, _on_unix_sig))
+                    glib_sources.append(GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, _on_unix_sig))
+                except Exception:
+                    pass
+                Gtk.main()
+            elif media_path is not None and media_kind in {"image", "gif"}:
+                _run_tk_image_fallback(x11, media_path, geom, cfg, _poll_x11_and_keep_awake)
+            else:
+                x11_fd = x11.connection_number()
+                last_raise = time.monotonic()
+                while _poll_x11_and_keep_awake():
+                    if video_player is not None:
+                        video_player.tick()
+                    now = time.monotonic()
+                    if cfg.lock.keep_on_top and (now - last_raise) >= 0.5:
+                        stack_wids = []
+                        if video_player is not None and getattr(video_player, "wid", 0):
+                            stack_wids.append(int(video_player.wid))
+                        stack_wids.append(shield_wid)
+                        x11.restack_top_to_bottom(stack_wids)
+                        last_raise = now
+                    if x11_fd >= 0:
+                        try:
+                            select.select([x11_fd], [], [], 0.15)
+                        except (OSError, ValueError):
+                            time.sleep(0.05)
+                    else:
+                        time.sleep(0.05)
+        finally:
+            if gtk_bundle is not None:
+                for src_id in glib_sources:
+                    try:
+                        gtk_bundle[3].source_remove(src_id)
+                    except Exception:
+                        pass
+            for cleanup in gtk_cleanups:
+                try:
+                    cleanup()
+                except Exception:
+                    pass
+            if video_player is not None:
+                try:
+                    video_player.stop()
+                except Exception:
+                    pass
+            signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGTERM, prev_sigterm)
+    finally:
+        try:
+            inhibitor.stop()
+        except Exception:
+            pass
+        if grabbed:
+            try:
+                x11.ungrab_all_inputs()
+            except Exception:
+                pass
+        if shield_wid:
+            try:
+                x11.destroy_window(shield_wid)
+            except Exception:
+                pass
+        if blank_cursor:
+            try:
+                x11.free_cursor(blank_cursor)
+            except Exception:
+                pass
+        x11.close()
+        try:
+            lock_fh.close()
+        except OSError:
+            pass
+
+    elapsed_str = format_elapsed(time.monotonic() - start_mono)
+    print(f"[pimp_my_lock] Idle screen exited after {elapsed_str}.", flush=True)
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Diagnostics (--check) & CLI
 # ---------------------------------------------------------------------------
 
@@ -2210,6 +3218,18 @@ def run_check(cfg: AppConfig) -> int:
         print("Configured media: (empty)")
 
     print(f"Clock / Text HUD: clock={'on' if cfg.clock.enabled else 'off'} | text={'on' if cfg.text.enabled and cfg.text.content else 'off'}")
+    gio_ok = _import_gio() is not None
+    gsi_ok = bool(shutil.which("gnome-session-inhibit"))
+    sysi_ok = bool(shutil.which("systemd-inhibit"))
+    print(
+        f"Idle keep-awake : Gio D-Bus={'OK' if gio_ok else 'NO'} | "
+        f"gnome-session-inhibit={'OK' if gsi_ok else 'NO'} | "
+        f"systemd-inhibit={'OK' if sysi_ok else 'NO'}"
+    )
+    print(
+        f"Idle screen     : bg={cfg.idle.background} | media={'on' if cfg.idle.show_media else 'off'} | "
+        f"clock={'on' if cfg.idle.show_clock else 'off'} | interval={cfg.idle.keep_awake_interval}s"
+    )
     return 0
 
 
@@ -2228,7 +3248,7 @@ def run_settings_gui(cfg: AppConfig) -> int:
     cfg = load_config(cfg.config_path)
 
     win = Gtk.Window(title="Pimp My Lock Settings")
-    win.set_default_size(640, 540)
+    win.set_default_size(720, 560)
     win.set_border_width(0)
     win.set_position(Gtk.WindowPosition.CENTER)
 
@@ -2269,9 +3289,12 @@ def run_settings_gui(cfg: AppConfig) -> int:
     status_label = Gtk.Label(label=f"Config: {cfg.config_path}")
     status_label.set_xalign(0.0)
     status_label.set_ellipsize(3)
+    idle_now_btn = Gtk.Button(label="Idle Screen")
+    idle_now_btn.set_tooltip_text("Start fullscreen idle screen (blocks all input except Ctrl+C)")
     lock_now_btn = Gtk.Button(label="Lock Now")
     footer.pack_start(status_label, True, True, 0)
     footer.pack_end(lock_now_btn, False, False, 0)
+    footer.pack_end(idle_now_btn, False, False, 0)
     root_box.pack_end(footer, False, False, 0)
 
     def _set_status(msg: str) -> None:
@@ -2533,7 +3556,58 @@ def run_settings_gui(cfg: AppConfig) -> int:
 
     stack.add_titled(hud_grid, "hud", "Clock & Text")
 
-    # --- Tab 4: Shortcut & Lock ---
+    # --- Tab 4: Idle Screen ---
+    idle_grid = _make_grid()
+    ir = 0
+    idle_intro = Gtk.Label(
+        label=(
+            "Fullscreen idle screen for dual-screen laptop HDMI sessions: inhibits desktop idle "
+            "lock via GNOME/freedesktop/X11 APIs and blocks all keyboard & mouse input except Ctrl+C."
+        )
+    )
+    idle_intro.set_xalign(0.0)
+    idle_intro.set_line_wrap(True)
+    idle_intro.get_style_context().add_class("dim-label")
+    idle_grid.attach(idle_intro, 0, ir, 2, 1)
+    ir += 1
+
+    idle_bg_btn = _make_color_button(cfg.idle.background)
+    idle_msg_entry = Gtk.Entry()
+    idle_msg_entry.set_text(cfg.idle.message)
+    idle_msg_entry.set_placeholder_text("e.g. Laptop on HDMI")
+    idle_msg_entry.set_hexpand(True)
+    idle_media_sw = _make_switch(cfg.idle.show_media)
+    idle_clock_sw = _make_switch(cfg.idle.show_clock)
+    idle_elapsed_sw = _make_switch(cfg.idle.show_elapsed)
+    idle_hint_sw = _make_switch(cfg.idle.show_hint)
+    idle_interval_spin = Gtk.SpinButton.new_with_range(5, 300, 5)
+    idle_interval_spin.set_value(cfg.idle.keep_awake_interval)
+    idle_interval_spin.set_halign(Gtk.Align.START)
+
+    idle_grid.attach(_row_label("Background Color"), 0, ir, 1, 1)
+    idle_grid.attach(idle_bg_btn, 1, ir, 1, 1)
+    ir += 1
+    idle_grid.attach(_row_label("Status Message"), 0, ir, 1, 1)
+    idle_grid.attach(idle_msg_entry, 1, ir, 1, 1)
+    ir += 1
+    idle_grid.attach(_row_label("Show Media Overlay"), 0, ir, 1, 1)
+    idle_grid.attach(idle_media_sw, 1, ir, 1, 1)
+    ir += 1
+    idle_grid.attach(_row_label("Show Live Clock"), 0, ir, 1, 1)
+    idle_grid.attach(idle_clock_sw, 1, ir, 1, 1)
+    ir += 1
+    idle_grid.attach(_row_label("Show Elapsed Timer"), 0, ir, 1, 1)
+    idle_grid.attach(idle_elapsed_sw, 1, ir, 1, 1)
+    ir += 1
+    idle_grid.attach(_row_label("Show Ctrl+C Hint"), 0, ir, 1, 1)
+    idle_grid.attach(idle_hint_sw, 1, ir, 1, 1)
+    ir += 1
+    idle_grid.attach(_row_label("Keep-Awake Refresh (s)"), 0, ir, 1, 1)
+    idle_grid.attach(idle_interval_spin, 1, ir, 1, 1)
+
+    stack.add_titled(idle_grid, "idle", "Idle Screen")
+
+    # --- Tab 5: Shortcut & Lock ---
     lock_grid = _make_grid()
     current_kb = get_gnome_keybind()
     kb_combo = _make_combo_entry([val for _lbl, val in GNOME_KEYBIND_PRESETS if val] + ["Disabled"], current_kb or "Disabled")
@@ -2642,6 +3716,7 @@ def run_settings_gui(cfg: AppConfig) -> int:
             clock=dataclasses.replace(cfg.clock),
             text=dataclasses.replace(cfg.text),
             lock=dataclasses.replace(cfg.lock),
+            idle=dataclasses.replace(cfg.idle),
         )
         new_cfg.media.path = media_entry.get_text().strip()
         new_cfg.media.x = x_combo.get_child().get_text().strip() or "center"
@@ -2676,6 +3751,14 @@ def run_settings_gui(cfg: AppConfig) -> int:
         new_cfg.lock.preview_seconds = float(preview_spin.get_value())
         new_cfg.lock.keep_on_top = keep_top_sw.get_active()
         new_cfg.lock.command = lock_cmd_entry.get_text().strip() or "/usr/share/42/ft_lock"
+
+        new_cfg.idle.background = _color_btn_hex(idle_bg_btn)
+        new_cfg.idle.message = idle_msg_entry.get_text().strip()
+        new_cfg.idle.show_media = idle_media_sw.get_active()
+        new_cfg.idle.show_clock = idle_clock_sw.get_active()
+        new_cfg.idle.show_elapsed = idle_elapsed_sw.get_active()
+        new_cfg.idle.show_hint = idle_hint_sw.get_active()
+        new_cfg.idle.keep_awake_interval = int(idle_interval_spin.get_value())
 
         if not is_valid_pos_spec(new_cfg.media.x, "x"):
             raise ValueError(f"Invalid X position: {new_cfg.media.x}")
@@ -2740,8 +3823,15 @@ def run_settings_gui(cfg: AppConfig) -> int:
         subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--config", str(cfg.config_path)])
         Gtk.main_quit()
 
+    def _on_idle_now(_btn: Any) -> None:
+        if not _on_save(None):
+            return
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--config", str(cfg.config_path), "--idle"])
+        Gtk.main_quit()
+
     save_btn.connect("clicked", _on_save)
     preview_btn.connect("clicked", _on_preview)
+    idle_now_btn.connect("clicked", _on_idle_now)
     lock_now_btn.connect("clicked", _on_lock_now)
     win.connect("destroy", Gtk.main_quit)
 
@@ -2762,6 +3852,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("positional", nargs="*", metavar="ARG", help="[media [x y [width [height]]]]")
     p.add_argument("-c", "--config", type=Path, default=DEFAULT_CONFIG_PATH, help="Path to config.ini")
     p.add_argument("--gui", "--settings", dest="gui", action="store_true", help="Open GTK3 settings window")
+    p.add_argument(
+        "--idle",
+        action="store_true",
+        help="Start fullscreen idle screen (keeps session awake, blocks all keyboard/mouse input except Ctrl+C)",
+    )
+    p.add_argument("--idle-message", help="Override status message shown on the idle screen")
+    p.add_argument("--idle-bg", help="Override idle screen background hex color (e.g. #0B0D12)")
+    p.add_argument("--no-idle-media", action="store_true", help="Hide configured media overlay in idle mode")
     p.add_argument("--preview", nargs="?", const=-1.0, type=float, metavar="SECONDS", help="Preview overlay without locking")
     p.add_argument("--check", action="store_true", help="Check workstation dependencies and config")
     p.add_argument("--init-config", action="store_true", help="Create default config.ini if missing")
@@ -2814,9 +3912,20 @@ def apply_cli_overrides(cfg: AppConfig, args: argparse.Namespace) -> None:
         cfg.media.opacity = max(0.0, min(1.0, args.opacity))
     if args.clock:
         cfg.clock.enabled = True
+        if args.idle:
+            cfg.idle.show_clock = True
     if args.text is not None:
         cfg.text.enabled = True
         cfg.text.content = args.text
+        if args.idle and args.idle_message is None:
+            cfg.idle.message = args.text
+    if args.idle_message is not None:
+        cfg.idle.message = args.idle_message
+    if args.idle_bg is not None:
+        parse_hex_rgba(args.idle_bg)
+        cfg.idle.background = args.idle_bg
+    if args.no_idle_media:
+        cfg.idle.show_media = False
 
     if not is_valid_pos_spec(cfg.media.x, "x"):
         raise ValueError(f"Invalid x position: {cfg.media.x!r}")
@@ -2866,6 +3975,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.check:
         return run_check(cfg)
+
+    if args.idle:
+        if args.preview is not None:
+            print("[pimp_my_lock] --idle and --preview cannot be combined.", file=sys.stderr)
+            return 2
+        return run_idle_screen(cfg)
 
     preview = args.preview is not None
     preview_secs = None if (args.preview is None or args.preview < 0) else args.preview

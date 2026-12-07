@@ -11,8 +11,9 @@ Upstream `v2` required `mpv`, `pqiv`, `mediainfo`, `wmctrl`, and `xdotool` (none
 This fork uses only libraries already present on 42 Le Havre Ubuntu 22.04 X11 stations:
 - **Zero sudo, zero extra packages**: uses preinstalled `python3`, `GTK3 + Cairo + GdkPixbuf`, `libX11`, `libXfixes`, and `libvlc.so.5` (with automatic fallback to `Tkinter + PIL`, `mpv`, or `cvlc`).
 - **Zero-CLI daily use**:
-  - **GNOME top-bar widget** (`lockscreen@pimpmylock.sh`): **Left-click** locks immediately, **Middle-click** runs a 5-second preview, **Right-click** opens a menu (Lock, Preview, Settings GUI, Open `config.ini`, Plain `ft_lock`).
-  - **Native GTK3 Settings GUI** (`pimp_my_lock --gui` or **"Pimp My Lock Settings"** in GNOME Activities): pick an image/GIF/video/folder, switch between Fullscreen / Centered / Bottom Sticker / Clock Only presets, drag opacity, configure clock & text, change shortcut, and preview with one click.
+  - **GNOME top-bar widget** (`lockscreen@pimpmylock.sh`): **Left-click** locks immediately, **Middle-click** runs a 5-second preview, **Right-click** opens a menu (Lock, Preview, Idle Screen, Settings GUI, Open `config.ini`, Plain `ft_lock`).
+  - **Fullscreen Idle Screen** (`pimp_my_lock --idle`): built for dual-screen laptop-on-HDMI workflows at 42. Keeps the desktop awake via standard GNOME (`org.gnome.SessionManager.Inhibit`), freedesktop (`org.freedesktop.ScreenSaver.Inhibit`), and X11 (`XResetScreenSaver`) inhibitors (with `gnome-session-inhibit`/`systemd-inhibit` fallback), hides the cursor, and exclusively grabs all keyboard & mouse input so accidental bumps never touch your open apps, leaving only `Ctrl+C` to exit cleanly.
+  - **Native GTK3 Settings GUI** (`pimp_my_lock --gui` or **"Pimp My Lock Settings"** in GNOME Activities): pick an image/GIF/video/folder, switch between Fullscreen / Centered / Bottom Sticker / Clock Only presets, drag opacity, configure clock, text, idle screen, and shortcut, and preview with one click.
   - **GNOME keyboard shortcut**: binds `Super + L` automatically (customizable in the Settings GUI or via `--keybind`).
 - **Config file**: clean INI file at `~/.config/pimp_my_lock/config.ini` kept in sync with the Settings GUI.
 - **100% click-through & campus-safe**: uses `libXfixes` empty input regions so keyboard/mouse always go straight to `ft_lock`, and removes upstream's synthetic `xdotool click 1` loop so 42's inactivity auto-logout stays untouched.
@@ -40,6 +41,7 @@ After `./install.sh`, reload GNOME Shell on X11 so it picks up the top-bar widge
 
 - **Lock**: left-click the lock icon in the top bar, or press `Super + L`.
 - **Preview (without locking)**: middle-click the top-bar lock icon, or right-click -> **Preview Lockscreen**.
+- **Idle Screen (HDMI dual-screen mode)**: right-click the top-bar lock icon -> **Idle Screen (Ctrl+C to exit)**, or run `pimp_my_lock --idle`. Press `Ctrl+C` to exit and restore keyboard/mouse immediately.
 - **Configure**: right-click the top-bar lock icon -> **Settings...**, or press `Super` and open **Pimp My Lock Settings**.
 - **Fullscreen wallpaper**: in Settings -> **Media**, click the **Fullscreen** preset (`x = 0`, `y = 0`, `width = 100%`, `height = 100%`, `fit = cover`), pick your image/GIF/video, click **Preview**, then **Save**.
 
@@ -49,6 +51,9 @@ All CLI flags and upstream positional arguments work alongside the GUI and overr
 
 ```bash
 pimp_my_lock                                        # Lock using ~/.config/pimp_my_lock/config.ini
+pimp_my_lock --idle                                 # Fullscreen idle screen (blocks all input except Ctrl+C)
+pimp_my_lock --idle --text "Laptop on HDMI"         # Idle screen with custom status label
+pimp_my_lock --idle --no-idle-media                 # Minimal dark idle screen (clock + elapsed timer only)
 pimp_my_lock --edit                                 # Edit ~/.config/pimp_my_lock/config.ini in $EDITOR
 pimp_my_lock --preview [seconds]                    # Preview without locking (default 5s)
 pimp_my_lock --gui                                  # Open GTK3 Settings window

@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import datetime
 import importlib.util
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC_PATH = ROOT / "src" / "pimp_my_lock.py"
@@ -37,6 +39,13 @@ class TestConfigAndParsing(unittest.TestCase):
             self.assertEqual(cfg.lock.command, "/usr/share/42/ft_lock")
             self.assertTrue(cfg.video.mute)
             self.assertTrue(cfg.lock.keep_on_top)
+            self.assertEqual(cfg.idle.background, "#0B0D12")
+            self.assertTrue(cfg.idle.show_media)
+            self.assertTrue(cfg.idle.show_clock)
+            self.assertEqual(cfg.idle.message, "Idle mode active")
+            self.assertTrue(cfg.idle.show_elapsed)
+            self.assertTrue(cfg.idle.show_hint)
+            self.assertEqual(cfg.idle.keep_awake_interval, 30)
 
     def test_custom_config_with_strftime_percent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -125,6 +134,13 @@ preview_seconds = 3
             orig.clock.format = "%H:%M:%S"
             orig.text.enabled = True
             orig.text.content = "mosmond@42lh"
+            orig.idle.background = "#121620"
+            orig.idle.show_media = False
+            orig.idle.show_clock = True
+            orig.idle.message = "Laptop on HDMI"
+            orig.idle.show_elapsed = True
+            orig.idle.show_hint = False
+            orig.idle.keep_awake_interval = 45
             pml.save_config(orig, cfg_path)
 
             loaded = pml.load_config(cfg_path)
@@ -139,6 +155,13 @@ preview_seconds = 3
             self.assertEqual(loaded.clock.format, "%H:%M:%S")
             self.assertTrue(loaded.text.enabled)
             self.assertEqual(loaded.text.content, "mosmond@42lh")
+            self.assertEqual(loaded.idle.background, "#121620")
+            self.assertFalse(loaded.idle.show_media)
+            self.assertTrue(loaded.idle.show_clock)
+            self.assertEqual(loaded.idle.message, "Laptop on HDMI")
+            self.assertTrue(loaded.idle.show_elapsed)
+            self.assertFalse(loaded.idle.show_hint)
+            self.assertEqual(loaded.idle.keep_awake_interval, 45)
 
     def test_gvariant_list_helpers(self) -> None:
         self.assertEqual(pml.parse_gvariant_str_list("@as []"), [])
@@ -222,6 +245,229 @@ class TestGeometryAndMedia(unittest.TestCase):
         with self.assertRaises(ValueError):
             pml.apply_cli_overrides(pml.AppConfig(), bad)
 
+    def test_idle_cli_overrides(self) -> None:
+        parser = pml.build_arg_parser()
+        args = parser.parse_args([
+            "--idle", "--text", "Laptop on HDMI", "--idle-bg", "#090B10", "--no-idle-media",
+        ])
+        cfg = pml.AppConfig()
+        pml.apply_cli_overrides(cfg, args)
+        self.assertTrue(args.idle)
+        self.assertEqual(cfg.idle.message, "Laptop on HDMI")
+        self.assertEqual(cfg.idle.background, "#090B10")
+        self.assertFalse(cfg.idle.show_media)
+
+        explicit_msg = parser.parse_args(["--idle", "--text", "Lock msg", "--idle-message", "HDMI mode"])
+        cfg2 = pml.AppConfig()
+        pml.apply_cli_overrides(cfg2, explicit_msg)
+        self.assertEqual(cfg2.idle.message, "HDMI mode")
+
+        bad_bg = parser.parse_args(["--idle", "--idle-bg", "notacolor"])
+        with self.assertRaises(ValueError):
+            pml.apply_cli_overrides(pml.AppConfig(), bad_bg)
+
+        self.assertEqual(pml.main(["--idle", "--preview"]), 2)
+
+
+class TestIdleModeEngine(unittest.TestCase):
+    def test_format_elapsed(self) -> None:
+        self.assertEqual(pml.format_elapsed(-5), "00:00:00")
+        self.assertEqual(pml.format_elapsed(0), "00:00:00")
+        self.assertEqual(pml.format_elapsed(59.9), "00:00:59")
+        self.assertEqual(pml.format_elapsed(60), "00:01:00")
+        self.assertEqual(pml.format_elapsed(3661), "01:01:01")
+
+    def test_ctrl_c_event_matching(self) -> None:
+        kp = pml.X_KEY_PRESS
+        kr = pml.X_KEY_RELEASE
+        ctrl = pml.X_CONTROL_MASK
+        # Allowed: Ctrl+c / Ctrl+C, including CapsLock and NumLock toggled on, and layout fallback
+        self.assertTrue(pml.is_ctrl_c_event(kp, ctrl, pml.XK_C_LOWER))
+        self.assertTrue(pml.is_ctrl_c_event(kp, ctrl, pml.XK_C_UPPER))
+        self.assertTrue(pml.is_ctrl_c_event(kp, ctrl | pml.X_LOCK_MASK, pml.XK_C_LOWER))
+        self.assertTrue(pml.is_ctrl_c_event(kp, ctrl | pml.X_MOD2_MASK, pml.XK_C_LOWER))
+        self.assertTrue(pml.is_ctrl_c_event(kp, ctrl | pml.X_LOCK_MASK | pml.X_MOD2_MASK, pml.XK_C_UPPER))
+        self.assertTrue(pml.is_ctrl_c_event(kp, ctrl, 0x06C3, fallback_keysym=pml.XK_C_LOWER))
+
+        # Blocked: releases, wrong keys, extra modifiers, plain keys, mouse events
+        self.assertFalse(pml.is_ctrl_c_event(kr, ctrl, pml.XK_C_LOWER))
+        self.assertFalse(pml.is_ctrl_c_event(pml.X_BUTTON_PRESS, ctrl, pml.XK_C_LOWER))
+        self.assertFalse(pml.is_ctrl_c_event(kp, 0, pml.XK_C_LOWER))
+        self.assertFalse(pml.is_ctrl_c_event(kp, ctrl | pml.X_SHIFT_MASK, pml.XK_C_UPPER))
+        self.assertFalse(pml.is_ctrl_c_event(kp, ctrl | pml.X_MOD1_MASK, pml.XK_C_LOWER))
+        self.assertFalse(pml.is_ctrl_c_event(kp, ctrl | pml.X_MOD4_MASK, pml.XK_C_LOWER))
+        self.assertFalse(pml.is_ctrl_c_event(kp, ctrl, 0x0064))  # Ctrl+d
+        self.assertFalse(pml.is_ctrl_c_event(kp, 0, 0xFF1B))     # Escape
+
+    def test_x11_ctypes_abi_layout(self) -> None:
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            self.assertEqual(ctypes.sizeof(pml.XEvent), 192)
+            self.assertEqual(ctypes.sizeof(pml.XKeyEvent), 96)
+            self.assertEqual(ctypes.sizeof(pml.XColor), 16)
+            self.assertEqual(pml.XKeyEvent.type.offset, 0)
+            self.assertEqual(pml.XKeyEvent.window.offset, 32)
+            self.assertEqual(pml.XKeyEvent.state.offset, 80)
+            self.assertEqual(pml.XKeyEvent.keycode.offset, 84)
+
+    def test_idle_inhibitor_dbus_lifecycle(self) -> None:
+        calls: list[tuple[str, str, tuple]] = []
+
+        class FakeVariant:
+            def __init__(self, _sig: str, val: tuple) -> None:
+                self._val = val
+
+            def unpack(self) -> tuple:
+                return self._val
+
+        class FakeBus:
+            def call_sync(self, bus_name, _obj_path, _iface, method, params, *_rest):
+                calls.append((bus_name, method, params.unpack()))
+                if method == "Inhibit":
+                    return FakeVariant("(u)", (101 if "gnome" in bus_name else 202,))
+                return None
+
+        class FakeGio:
+            class BusType:
+                SESSION = 2
+
+            class DBusCallFlags:
+                NONE = 0
+
+            @staticmethod
+            def bus_get_sync(_bus_type, _cancellable):
+                return FakeBus()
+
+        class FakeGLib:
+            Variant = FakeVariant
+
+            class VariantType:
+                @staticmethod
+                def new(sig: str) -> str:
+                    return sig
+
+        with mock.patch.object(pml, "_import_gio", return_value=(FakeGio, FakeGLib)):
+            inh = pml.IdleInhibitor("HDMI dual screen")
+            active = inh.start(toplevel_xid=0x1234)
+            self.assertEqual(active, ["gnome-session", "freedesktop-screensaver"])
+            inh.stop()
+
+        self.assertEqual(
+            calls,
+            [
+                ("org.gnome.SessionManager", "Inhibit", ("pimp_my_lock", 0x1234, "HDMI dual screen", 12)),
+                ("org.freedesktop.ScreenSaver", "Inhibit", ("pimp_my_lock", "HDMI dual screen")),
+                ("org.gnome.SessionManager", "Uninhibit", (101,)),
+                ("org.freedesktop.ScreenSaver", "UnInhibit", (202,)),
+            ],
+        )
+
+    def test_run_idle_screen_lifecycle_and_grab_cleanup(self) -> None:
+        class FakeX11:
+            def __init__(self, grab_result=(True, True), ctrl_c_after=2) -> None:
+                self.grab_result = grab_result
+                self.ctrl_c_after = ctrl_c_after
+                self.polls = 0
+                self.actions: list[str] = []
+
+            def get_screen_size(self):
+                return (1920, 1080)
+
+            def create_idle_shield_window(self, bg_hex: str):
+                self.actions.append(f"create_shield:{bg_hex}")
+                return (777, 888)
+
+            def grab_all_inputs(self, wid: int, cursor: int, timeout: float = 3.0):
+                self.actions.append(f"grab:{wid}:{cursor}")
+                return self.grab_result
+
+            def ungrab_all_inputs(self):
+                self.actions.append("ungrab")
+
+            def connection_number(self):
+                return -1
+
+            def drain_idle_events(self):
+                self.polls += 1
+                return self.polls >= self.ctrl_c_after
+
+            def reset_screensaver(self):
+                self.actions.append("reset_screensaver")
+
+            def restack_top_to_bottom(self, wids):
+                self.actions.append(f"restack:{list(wids)}")
+
+            def destroy_window(self, wid: int):
+                self.actions.append(f"destroy:{wid}")
+
+            def free_cursor(self, cursor: int):
+                self.actions.append(f"free_cursor:{cursor}")
+
+            def close(self):
+                self.actions.append("close")
+
+        class FakeInhibitor:
+            def __init__(self, _reason: str) -> None:
+                self.started = False
+                self.stopped = False
+
+            def start(self, toplevel_xid: int = 0):
+                self.started = True
+                return ["fake-dbus"]
+
+            def stop(self):
+                self.stopped = True
+
+        # 1. Normal lifecycle: ignores non-Ctrl+C polls, exits on Ctrl+C, cleans everything up
+        fake_x11 = FakeX11(grab_result=(True, True), ctrl_c_after=3)
+        fake_inh_holder: list[FakeInhibitor] = []
+
+        def _make_inh(reason: str) -> FakeInhibitor:
+            inst = FakeInhibitor(reason)
+            fake_inh_holder.append(inst)
+            return inst
+
+        cfg = pml.AppConfig()
+        cfg.idle.show_media = False
+        rc = pml.run_idle_screen(
+            cfg,
+            x11_factory=lambda: fake_x11,
+            inhibitor_factory=_make_inh,
+            gtk_importer=lambda: None,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(fake_x11.polls, 3)
+        self.assertTrue(fake_inh_holder[0].started)
+        self.assertTrue(fake_inh_holder[0].stopped)
+        self.assertIn("create_shield:#0B0D12", fake_x11.actions)
+        self.assertIn("grab:777:888", fake_x11.actions)
+        self.assertIn("reset_screensaver", fake_x11.actions)
+        self.assertIn("ungrab", fake_x11.actions)
+        self.assertIn("destroy:777", fake_x11.actions)
+        self.assertIn("free_cursor:888", fake_x11.actions)
+        self.assertIn("close", fake_x11.actions)
+
+        # 2. Failed pointer grab: cleanly ungrabs partial grab, destroys shield, returns 1
+        fail_x11 = FakeX11(grab_result=(True, False))
+        fail_inh_holder: list[FakeInhibitor] = []
+
+        def _make_fail_inh(reason: str) -> FakeInhibitor:
+            inst = FakeInhibitor(reason)
+            fail_inh_holder.append(inst)
+            return inst
+
+        rc_fail = pml.run_idle_screen(
+            cfg,
+            x11_factory=lambda: fail_x11,
+            inhibitor_factory=_make_fail_inh,
+            gtk_importer=lambda: None,
+        )
+        self.assertEqual(rc_fail, 1)
+        self.assertFalse(fail_inh_holder[0].started)
+        self.assertIn("ungrab", fail_x11.actions)
+        self.assertIn("destroy:777", fail_x11.actions)
+        self.assertIn("free_cursor:888", fail_x11.actions)
+        self.assertIn("close", fail_x11.actions)
+
 
 class TestCairoRendering(unittest.TestCase):
     def test_offscreen_pixbuf_and_hud_render(self) -> None:
@@ -254,6 +500,35 @@ class TestCairoRendering(unittest.TestCase):
         )
         hud_data = bytes(hud_surf.get_data())
         self.assertTrue(any(b != 0 for b in hud_data))
+
+    def test_offscreen_idle_hud_render_standalone_and_media(self) -> None:
+        bundle = pml._import_gtk3()
+        if bundle is None:
+            self.skipTest("GTK3/Cairo not installed in test environment")
+        _Gtk, _Gdk, _GdkPixbuf, _GLib, Pango, PangoCairo, cairo, _ = bundle
+
+        cfg = pml.AppConfig()
+        cfg.idle.message = "Laptop on HDMI"
+        now = datetime.datetime(2026, 12, 7, 14, 35, 0)
+
+        standalone = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1280, 720)
+        cr1 = cairo.Context(standalone)
+        pml.draw_idle_hud_on_cairo(
+            cr1, 1280, 720, cfg, 754.0, False, cairo, Pango, PangoCairo, now=now,
+        )
+        self.assertTrue(any(b != 0 for b in bytes(standalone.get_data())))
+
+        media_overlay = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1280, 720)
+        cr2 = cairo.Context(media_overlay)
+        pml.draw_idle_hud_on_cairo(
+            cr2, 1280, 720, cfg, 754.0, True, cairo, Pango, PangoCairo, now=now,
+        )
+        # Center pixel must remain transparent when media overlay is active
+        stride = media_overlay.get_stride()
+        buf = bytes(media_overlay.get_data())
+        center_offset = (720 // 2) * stride + (1280 // 2) * 4
+        self.assertEqual(buf[center_offset:center_offset + 4], b"\x00\x00\x00\x00")
+        self.assertTrue(any(b != 0 for b in buf))
 
 
 if __name__ == "__main__":
