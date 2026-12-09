@@ -44,7 +44,6 @@ class TestConfigAndParsing(unittest.TestCase):
             self.assertTrue(cfg.idle.show_clock)
             self.assertEqual(cfg.idle.message, "Idle mode active")
             self.assertTrue(cfg.idle.show_elapsed)
-            self.assertTrue(cfg.idle.show_hint)
             self.assertEqual(cfg.idle.keep_awake_interval, 30)
 
     def test_custom_config_with_strftime_percent(self) -> None:
@@ -83,10 +82,15 @@ position = bottom-center
 
 [lock]
 preview_seconds = 3
+
+[idle]
+show_hint = true
+message = Old config test
 """,
                 encoding="utf-8",
             )
             cfg = pml.load_config(cfg_path)
+            self.assertEqual(cfg.idle.message, "Old config test")
             self.assertEqual(cfg.media.fit, "cover")
             self.assertAlmostEqual(cfg.media.opacity, 0.75)
             self.assertEqual(cfg.media.border_radius, 16)
@@ -139,7 +143,6 @@ preview_seconds = 3
             orig.idle.show_clock = True
             orig.idle.message = "Laptop on HDMI"
             orig.idle.show_elapsed = True
-            orig.idle.show_hint = False
             orig.idle.keep_awake_interval = 45
             pml.save_config(orig, cfg_path)
 
@@ -160,7 +163,6 @@ preview_seconds = 3
             self.assertTrue(loaded.idle.show_clock)
             self.assertEqual(loaded.idle.message, "Laptop on HDMI")
             self.assertTrue(loaded.idle.show_elapsed)
-            self.assertFalse(loaded.idle.show_hint)
             self.assertEqual(loaded.idle.keep_awake_interval, 45)
 
     def test_gvariant_list_helpers(self) -> None:
@@ -248,11 +250,12 @@ class TestGeometryAndMedia(unittest.TestCase):
     def test_idle_cli_overrides(self) -> None:
         parser = pml.build_arg_parser()
         args = parser.parse_args([
-            "--idle", "--text", "Laptop on HDMI", "--idle-bg", "#090B10", "--no-idle-media",
+            "--idle", "-y", "--text", "Laptop on HDMI", "--idle-bg", "#090B10", "--no-idle-media",
         ])
         cfg = pml.AppConfig()
         pml.apply_cli_overrides(cfg, args)
         self.assertTrue(args.idle)
+        self.assertTrue(args.yes)
         self.assertEqual(cfg.idle.message, "Laptop on HDMI")
         self.assertEqual(cfg.idle.background, "#090B10")
         self.assertFalse(cfg.idle.show_media)
@@ -361,6 +364,159 @@ class TestIdleModeEngine(unittest.TestCase):
             ],
         )
 
+    def test_idle_confirm_prompts(self) -> None:
+        import io
+        import os
+
+        cfg = pml.AppConfig()
+        msg = pml.format_idle_confirm_message(cfg)
+        self.assertIn("Ctrl + C", msg)
+        self.assertIn("HOW TO CUT / STOP", msg)
+
+        # 1. skip_confirm=True prints banner and returns True without asking
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            self.assertTrue(pml.confirm_idle_start(cfg, skip_confirm=True, is_tty=True))
+        self.assertIn("Ctrl + C", buf.getvalue())
+
+        # 2. Interactive TTY accepts y / YES, rejects empty / n, re-prompts invalid input
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            self.assertTrue(pml.confirm_idle_start(cfg, is_tty=True, input_fn=lambda _p: "y"))
+            self.assertTrue(pml.confirm_idle_start(cfg, is_tty=True, input_fn=lambda _p: "YES"))
+            self.assertFalse(pml.confirm_idle_start(cfg, is_tty=True, input_fn=lambda _p: ""))
+            self.assertFalse(pml.confirm_idle_start(cfg, is_tty=True, input_fn=lambda _p: "n"))
+
+        answers = iter(["maybe", "y"])
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            self.assertTrue(pml.confirm_idle_start(cfg, is_tty=True, input_fn=lambda _p: next(answers)))
+        self.assertIn("Please type 'y'", buf.getvalue())
+
+        # 3. KeyboardInterrupt / EOFError cancel cleanly
+        def _raise_kb(_p: str) -> str:
+            raise KeyboardInterrupt
+
+        def _raise_eof(_p: str) -> str:
+            raise EOFError
+
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.assertFalse(pml.confirm_idle_start(cfg, is_tty=True, input_fn=_raise_kb))
+            self.assertFalse(pml.confirm_idle_start(cfg, is_tty=True, input_fn=_raise_eof))
+
+        # 4. Non-TTY with GTK + DISPLAY delegates to GTK confirm dialog
+        gtk_called: list[bool] = []
+
+        def _fake_gtk_confirm(_bundle) -> bool:
+            gtk_called.append(True)
+            return True
+
+        with mock.patch.dict(os.environ, {"DISPLAY": ":0"}, clear=False):
+            self.assertTrue(
+                pml.confirm_idle_start(
+                    cfg,
+                    is_tty=False,
+                    gtk_importer=lambda: ("fake_gtk",),
+                    gtk_confirm_fn=_fake_gtk_confirm,
+                )
+            )
+        self.assertEqual(gtk_called, [True])
+
+        # 4b. Verify confirm_idle_start_gtk builds dialog cleanly with OK and Cancel
+        class FakeStyleCtx:
+            def __init__(self) -> None:
+                self.classes: list[str] = []
+
+            def add_class(self, cls: str) -> None:
+                self.classes.append(cls)
+
+        class FakeBtn:
+            def __init__(self, label: str) -> None:
+                self.label = label
+                self.ctx = FakeStyleCtx()
+
+            def get_style_context(self) -> FakeStyleCtx:
+                return self.ctx
+
+        created_dlgs: list[object] = []
+
+        class FakeDialog:
+            def __init__(self, **kwargs) -> None:
+                self.kwargs = kwargs
+                self.title = ""
+                self.secondary = ""
+                self.buttons: list[tuple[str, int]] = []
+                self.destroyed = False
+                self.keep_above = False
+                created_dlgs.append(self)
+
+            def set_title(self, t: str) -> None:
+                self.title = t
+
+            def set_position(self, _pos) -> None:
+                pass
+
+            def set_keep_above(self, val: bool) -> None:
+                self.keep_above = val
+
+            def format_secondary_text(self, txt: str) -> None:
+                self.secondary = txt
+
+            def add_button(self, label: str, resp: int) -> FakeBtn:
+                self.buttons.append((label, resp))
+                return FakeBtn(label)
+
+            def set_default_response(self, _resp: int) -> None:
+                pass
+
+            def run(self) -> int:
+                return next_resp[0]
+
+            def destroy(self) -> None:
+                self.destroyed = True
+
+        next_resp = [1]
+
+        class FakeGtk:
+            MessageDialog = FakeDialog
+
+            class MessageType:
+                INFO = 0
+
+            class ButtonsType:
+                NONE = 0
+
+            class WindowPosition:
+                CENTER = 1
+
+            class ResponseType:
+                OK = 1
+                CANCEL = 2
+
+            @staticmethod
+            def events_pending() -> bool:
+                return False
+
+            @staticmethod
+            def main_iteration_do(_blocking: bool) -> None:
+                pass
+
+        self.assertTrue(pml.confirm_idle_start_gtk((FakeGtk,)))
+        self.assertTrue(created_dlgs[-1].destroyed)
+        self.assertTrue(created_dlgs[-1].keep_above)
+        self.assertIn("Ctrl + C", created_dlgs[-1].secondary)
+        next_resp[0] = 2
+        self.assertFalse(pml.confirm_idle_start_gtk((FakeGtk,), parent="win"))
+        self.assertFalse(created_dlgs[-1].keep_above)
+
+        # 5. Non-TTY without GTK fails closed
+        err_buf = io.StringIO()
+        with mock.patch("sys.stderr", err_buf):
+            self.assertFalse(
+                pml.confirm_idle_start(cfg, is_tty=False, gtk_importer=lambda: None)
+            )
+        self.assertIn("--yes", err_buf.getvalue())
+
     def test_run_idle_screen_lifecycle_and_grab_cleanup(self) -> None:
         class FakeX11:
             def __init__(self, grab_result=(True, True), ctrl_c_after=2) -> None:
@@ -417,6 +573,25 @@ class TestIdleModeEngine(unittest.TestCase):
             def stop(self):
                 self.stopped = True
 
+        # 0. Declined confirmation: exits 0 without touching X11 or inhibitor
+        declined_x11_called = [False]
+
+        def _should_not_open_x11():
+            declined_x11_called[0] = True
+            return FakeX11()
+
+        cfg = pml.AppConfig()
+        cfg.idle.show_media = False
+        rc_declined = pml.run_idle_screen(
+            cfg,
+            x11_factory=_should_not_open_x11,
+            inhibitor_factory=lambda r: FakeInhibitor(r),
+            gtk_importer=lambda: None,
+            confirm_fn=lambda _c: False,
+        )
+        self.assertEqual(rc_declined, 0)
+        self.assertFalse(declined_x11_called[0])
+
         # 1. Normal lifecycle: ignores non-Ctrl+C polls, exits on Ctrl+C, cleans everything up
         fake_x11 = FakeX11(grab_result=(True, True), ctrl_c_after=3)
         fake_inh_holder: list[FakeInhibitor] = []
@@ -426,13 +601,12 @@ class TestIdleModeEngine(unittest.TestCase):
             fake_inh_holder.append(inst)
             return inst
 
-        cfg = pml.AppConfig()
-        cfg.idle.show_media = False
         rc = pml.run_idle_screen(
             cfg,
             x11_factory=lambda: fake_x11,
             inhibitor_factory=_make_inh,
             gtk_importer=lambda: None,
+            confirm_fn=lambda _c: True,
         )
         self.assertEqual(rc, 0)
         self.assertEqual(fake_x11.polls, 3)
@@ -460,6 +634,7 @@ class TestIdleModeEngine(unittest.TestCase):
             x11_factory=lambda: fail_x11,
             inhibitor_factory=_make_fail_inh,
             gtk_importer=lambda: None,
+            confirm_fn=lambda _c: True,
         )
         self.assertEqual(rc_fail, 1)
         self.assertFalse(fail_inh_holder[0].started)
@@ -523,12 +698,25 @@ class TestCairoRendering(unittest.TestCase):
         pml.draw_idle_hud_on_cairo(
             cr2, 1280, 720, cfg, 754.0, True, cairo, Pango, PangoCairo, now=now,
         )
-        # Center pixel must remain transparent when media overlay is active
+        # Center pixel AND entire bottom bar strip must remain completely transparent
         stride = media_overlay.get_stride()
         buf = bytes(media_overlay.get_data())
         center_offset = (720 // 2) * stride + (1280 // 2) * 4
         self.assertEqual(buf[center_offset:center_offset + 4], b"\x00\x00\x00\x00")
+        bottom_strip = buf[(720 - 120) * stride:]
+        self.assertFalse(any(b != 0 for b in bottom_strip))
+        # Top-right clock must still be rendered
         self.assertTrue(any(b != 0 for b in buf))
+
+        # When idle.show_clock is False, media overlay HUD must be 100% transparent
+        cfg_no_clock = pml.AppConfig()
+        cfg_no_clock.clock.enabled = True
+        cfg_no_clock.idle.show_clock = False
+        empty_overlay = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1280, 720)
+        pml.draw_idle_hud_on_cairo(
+            cairo.Context(empty_overlay), 1280, 720, cfg_no_clock, 754.0, True, cairo, Pango, PangoCairo, now=now,
+        )
+        self.assertFalse(any(b != 0 for b in bytes(empty_overlay.get_data())))
 
 
 if __name__ == "__main__":

@@ -46,7 +46,7 @@ def _init_x11_threads() -> None:
 _init_x11_threads()
 
 
-VERSION = "2.3.0-42lh"
+VERSION = "2.4.0-42lh"
 DEFAULT_CONFIG_DIR = Path(
     os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
 ) / "pimp_my_lock"
@@ -159,19 +159,18 @@ preview_seconds = 5
 
 [idle]
 # Fullscreen idle screen mode (`pimp_my_lock --idle`):
-# keeps the session awake using standard GNOME/freedesktop/X11 inhibitors
-# and grabs all keyboard and mouse input except Ctrl+C.
+# keeps the session awake using standard GNOME/freedesktop/X11 inhibitors,
+# grabs all keyboard and mouse input except Ctrl+C, and asks for confirmation
+# before starting (with no bottom bar drawn on screen).
 background = #0B0D12
 # Show your configured [media] overlay on top of the idle screen
 show_media = true
 # Show a live clock on the idle screen
 show_clock = true
-# Status message shown on the idle screen (e.g. "Laptop on HDMI")
+# Status message shown on the standalone idle screen when media is disabled
 message = Idle mode active
-# Show live elapsed idle duration (HH:MM:SS)
+# Show live elapsed idle duration (HH:MM:SS) on the standalone idle screen
 show_elapsed = true
-# Show bottom exit hint ("Keyboard & mouse locked | Press Ctrl+C to exit")
-show_hint = true
 # Interval in seconds for standard X11 screensaver reset (XResetScreenSaver)
 keep_awake_interval = 30
 """
@@ -247,7 +246,6 @@ class IdleConfig:
     show_clock: bool = True
     message: str = "Idle mode active"
     show_elapsed: bool = True
-    show_hint: bool = True
     keep_awake_interval: int = 30
 
 
@@ -402,7 +400,6 @@ def load_config(config_path: Path) -> AppConfig:
         cfg.idle.show_clock = _parse_bool(idl.get("show_clock", str(cfg.idle.show_clock)), True)
         cfg.idle.message = idl.get("message", cfg.idle.message).strip()
         cfg.idle.show_elapsed = _parse_bool(idl.get("show_elapsed", str(cfg.idle.show_elapsed)), True)
-        cfg.idle.show_hint = _parse_bool(idl.get("show_hint", str(cfg.idle.show_hint)), True)
         cfg.idle.keep_awake_interval = _parse_int(
             idl.get("keep_awake_interval", str(cfg.idle.keep_awake_interval)), 30, 5, 300
         )
@@ -486,7 +483,6 @@ def save_config(cfg: AppConfig, config_path: Optional[Path] = None) -> Path:
         f"show_clock = {_bool_str(cfg.idle.show_clock)}",
         f"message = {cfg.idle.message}",
         f"show_elapsed = {_bool_str(cfg.idle.show_elapsed)}",
-        f"show_hint = {_bool_str(cfg.idle.show_hint)}",
         f"keep_awake_interval = {cfg.idle.keep_awake_interval}",
         "",
     ])
@@ -1863,54 +1859,31 @@ def draw_idle_hud_on_cairo(
                 bg_rgba=(1.0, 1.0, 1.0, 0.055),
                 border_rgba=(1.0, 1.0, 1.0, 0.13),
             )
-
-        if idle_cfg.show_hint:
-            hint_text = "Keyboard & mouse locked  |  Press Ctrl+C to exit"
-            h_layout, hlw, hlh = _make_layout(hint_text, "Sans 11")
-            cr.set_source_rgba(0.58, 0.64, 0.72, 0.72)
-            cr.move_to((width - hlw) / 2.0, height - hlh - 38.0)
-            pangocairo_mod.show_layout(cr, h_layout)
     else:
-        if cfg.clock.enabled:
-            draw_hud_on_cairo(
-                cr, width, height, cfg.clock, TextConfig(enabled=False),
-                cairo_mod, pango_mod, pangocairo_mod, now=current,
-            )
-        elif idle_cfg.show_clock:
-            fallback_clock = ClockConfig(
-                enabled=True,
-                format=cfg.clock.format or "%H:%M",
-                date_format=cfg.clock.date_format or "%a %d %b",
-                position="top-right",
-                margin_x=40,
-                margin_y=32,
-                font="Sans Bold",
-                size=48,
-                date_size=16,
-                color="#FFFFFF",
-                shadow=True,
-            )
-            draw_hud_on_cairo(
-                cr, width, height, fallback_clock, TextConfig(enabled=False),
-                cairo_mod, pango_mod, pangocairo_mod, now=current,
-            )
-
-        pill_parts = []
-        if idle_cfg.message:
-            pill_parts.append((idle_cfg.message, "Sans Medium 12", (0.94, 0.96, 0.98, 1.0)))
-        if idle_cfg.show_elapsed:
-            pill_parts.append((format_elapsed(elapsed_seconds), "Monospace 12", (0.76, 0.81, 0.88, 1.0)))
-        if idle_cfg.show_hint:
-            pill_parts.append(("Ctrl+C to exit", "Sans 11", (0.64, 0.70, 0.78, 0.95)))
-
-        if pill_parts:
-            _draw_status_pill(
-                width / 2.0,
-                height - 78.0,
-                pill_parts,
-                bg_rgba=(0.043, 0.051, 0.071, 0.78),
-                border_rgba=(1.0, 1.0, 1.0, 0.16),
-            )
+        if idle_cfg.show_clock:
+            if cfg.clock.enabled:
+                draw_hud_on_cairo(
+                    cr, width, height, cfg.clock, TextConfig(enabled=False),
+                    cairo_mod, pango_mod, pangocairo_mod, now=current,
+                )
+            else:
+                fallback_clock = ClockConfig(
+                    enabled=True,
+                    format=cfg.clock.format or "%H:%M",
+                    date_format=cfg.clock.date_format or "%a %d %b",
+                    position="top-right",
+                    margin_x=40,
+                    margin_y=32,
+                    font="Sans Bold",
+                    size=48,
+                    date_size=16,
+                    color="#FFFFFF",
+                    shadow=True,
+                )
+                draw_hud_on_cairo(
+                    cr, width, height, fallback_clock, TextConfig(enabled=False),
+                    cairo_mod, pango_mod, pangocairo_mod, now=current,
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -2422,7 +2395,7 @@ def _build_gtk_idle_hud_window(
         gdk_win.move_resize(mx, my, mw, mh)
         gdk_win.raise_()
 
-    if cfg.idle.show_clock or cfg.idle.show_elapsed or cfg.clock.enabled:
+    if cfg.idle.show_clock or (not has_media and cfg.idle.show_elapsed):
         def _tick_idle() -> bool:
             area.queue_draw()
             return True
@@ -2930,16 +2903,135 @@ class IdleInhibitor:
         self.active_backends = []
 
 
+IDLE_CONFIRM_TITLE = "Start Idle Screen?"
+IDLE_CONFIRM_CLI_LINES = (
+    "============================================================",
+    "  PIMP MY LOCK - IDLE SCREEN MODE",
+    "============================================================",
+    "  - Keeps your session awake (prevents auto-lock).",
+    "  - Blocks all keyboard and mouse input.",
+    "  - No exit bar is shown on screen.",
+    "",
+    "  HOW TO CUT / STOP THE PROGRAM:",
+    "    Press Ctrl + C at any time to exit immediately",
+    "    and restore keyboard and mouse control.",
+    "============================================================",
+)
+IDLE_CONFIRM_GUI_BODY = (
+    "Your screen will stay awake and all keyboard and mouse input will be blocked.\n"
+    "No exit bar will be shown on screen.\n\n"
+    "How to cut / stop the program:\n"
+    "Press Ctrl + C at any time to exit immediately and restore input."
+)
+
+
+def format_idle_confirm_message(cfg: AppConfig) -> str:
+    """Build the pre-launch idle mode instructions explaining how to cut the program."""
+    return "\n".join(IDLE_CONFIRM_CLI_LINES)
+
+
+def confirm_idle_start_gtk(
+    gtk_bundle: Tuple[Any, ...],
+    parent: Any = None,
+) -> bool:
+    """Show a native GTK3 confirmation dialog explaining how to stop idle mode."""
+    Gtk = gtk_bundle[0]
+    dlg = Gtk.MessageDialog(
+        transient_for=parent,
+        modal=True,
+        message_type=Gtk.MessageType.INFO,
+        buttons=Gtk.ButtonsType.NONE,
+        text="Start fullscreen idle screen?",
+    )
+    dlg.set_title(IDLE_CONFIRM_TITLE)
+    dlg.set_position(Gtk.WindowPosition.CENTER)
+    if parent is None:
+        dlg.set_keep_above(True)
+    dlg.format_secondary_text(IDLE_CONFIRM_GUI_BODY)
+    dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    start_btn = dlg.add_button("Start Idle Screen", Gtk.ResponseType.OK)
+    start_btn.get_style_context().add_class("suggested-action")
+    dlg.set_default_response(Gtk.ResponseType.CANCEL)
+    response = dlg.run()
+    dlg.destroy()
+    while Gtk.events_pending():
+        Gtk.main_iteration_do(False)
+    return response == Gtk.ResponseType.OK
+
+
+def confirm_idle_start(
+    cfg: AppConfig,
+    skip_confirm: bool = False,
+    gtk_importer: Callable[[], Any] = _import_gtk3,
+    input_fn: Callable[[str], str] = input,
+    is_tty: Optional[bool] = None,
+    gtk_confirm_fn: Callable[[Tuple[Any, ...]], bool] = confirm_idle_start_gtk,
+) -> bool:
+    """Display clear Ctrl+C exit instructions and require user confirmation before idle mode."""
+    banner = format_idle_confirm_message(cfg)
+    if skip_confirm:
+        print(banner, flush=True)
+        return True
+
+    interactive_tty = (
+        is_tty
+        if is_tty is not None
+        else (sys.stdin.isatty() and sys.stdout.isatty())
+    )
+    if interactive_tty:
+        print(banner, flush=True)
+        while True:
+            try:
+                answer = input_fn("Start idle screen? [y/N]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print("\n[pimp_my_lock] Idle screen cancelled.", flush=True)
+                return False
+            if answer in {"y", "yes"}:
+                return True
+            if answer in {"", "n", "no"}:
+                print("[pimp_my_lock] Idle screen cancelled.", flush=True)
+                return False
+            print("Please type 'y' to start or 'n' to cancel.", flush=True)
+
+    gtk_bundle = gtk_importer()
+    if gtk_bundle is not None and os.environ.get("DISPLAY"):
+        confirmed = gtk_confirm_fn(gtk_bundle)
+        if confirmed:
+            time.sleep(0.08)
+        return confirmed
+
+    print(
+        "[pimp_my_lock] Cannot prompt for idle screen confirmation without a terminal or GTK3 display.\n"
+        "Run interactively or pass --yes to skip confirmation (press Ctrl + C to exit idle mode).",
+        file=sys.stderr,
+    )
+    return False
+
+
 def run_idle_screen(
     cfg: AppConfig,
     x11_factory: Callable[[], Any] = X11Helper,
     inhibitor_factory: Callable[[str], Any] = IdleInhibitor,
     gtk_importer: Callable[[], Any] = _import_gtk3,
+    skip_confirm: bool = False,
+    confirm_fn: Optional[Callable[[AppConfig], bool]] = None,
 ) -> int:
     """Run fullscreen idle screen: inhibits session idle lock and blocks all input except Ctrl+C."""
     lock_fh = acquire_instance_lock()
     if lock_fh is None:
         print("[pimp_my_lock] Another instance is already running.", file=sys.stderr)
+        return 0
+
+    confirmed = (
+        confirm_fn(cfg)
+        if confirm_fn is not None
+        else confirm_idle_start(cfg, skip_confirm=skip_confirm, gtk_importer=gtk_importer)
+    )
+    if not confirmed:
+        try:
+            lock_fh.close()
+        except OSError:
+            pass
         return 0
 
     media_path: Optional[Path] = None
@@ -3042,11 +3134,12 @@ def run_idle_screen(
                     gtk_wid_getters.append(get_wid)
                     gtk_cleanups.append(cleanup)
 
-                _hw, h_get_wid, h_cleanup = _build_gtk_idle_hud_window(
-                    gtk_bundle, x11, monitor, cfg, start_mono, has_media=(media_path is not None),
-                )
-                gtk_wid_getters.append(h_get_wid)
-                gtk_cleanups.append(h_cleanup)
+                if media_path is None or cfg.idle.show_clock:
+                    _hw, h_get_wid, h_cleanup = _build_gtk_idle_hud_window(
+                        gtk_bundle, x11, monitor, cfg, start_mono, has_media=(media_path is not None),
+                    )
+                    gtk_wid_getters.append(h_get_wid)
+                    gtk_cleanups.append(h_cleanup)
 
                 def _restack() -> None:
                     # Top-to-bottom: idle HUD -> image/GIF -> video -> shield
@@ -3562,7 +3655,9 @@ def run_settings_gui(cfg: AppConfig) -> int:
     idle_intro = Gtk.Label(
         label=(
             "Fullscreen idle screen for dual-screen laptop HDMI sessions: inhibits desktop idle "
-            "lock via GNOME/freedesktop/X11 APIs and blocks all keyboard & mouse input except Ctrl+C."
+            "lock via GNOME/freedesktop/X11 APIs and blocks all keyboard & mouse input except Ctrl+C. "
+            "No bottom bar is drawn on screen; a confirmation prompt with Ctrl+C exit instructions "
+            "is shown before starting."
         )
     )
     idle_intro.set_xalign(0.0)
@@ -3579,7 +3674,6 @@ def run_settings_gui(cfg: AppConfig) -> int:
     idle_media_sw = _make_switch(cfg.idle.show_media)
     idle_clock_sw = _make_switch(cfg.idle.show_clock)
     idle_elapsed_sw = _make_switch(cfg.idle.show_elapsed)
-    idle_hint_sw = _make_switch(cfg.idle.show_hint)
     idle_interval_spin = Gtk.SpinButton.new_with_range(5, 300, 5)
     idle_interval_spin.set_value(cfg.idle.keep_awake_interval)
     idle_interval_spin.set_halign(Gtk.Align.START)
@@ -3587,7 +3681,7 @@ def run_settings_gui(cfg: AppConfig) -> int:
     idle_grid.attach(_row_label("Background Color"), 0, ir, 1, 1)
     idle_grid.attach(idle_bg_btn, 1, ir, 1, 1)
     ir += 1
-    idle_grid.attach(_row_label("Status Message"), 0, ir, 1, 1)
+    idle_grid.attach(_row_label("Status Message (no media)"), 0, ir, 1, 1)
     idle_grid.attach(idle_msg_entry, 1, ir, 1, 1)
     ir += 1
     idle_grid.attach(_row_label("Show Media Overlay"), 0, ir, 1, 1)
@@ -3596,11 +3690,8 @@ def run_settings_gui(cfg: AppConfig) -> int:
     idle_grid.attach(_row_label("Show Live Clock"), 0, ir, 1, 1)
     idle_grid.attach(idle_clock_sw, 1, ir, 1, 1)
     ir += 1
-    idle_grid.attach(_row_label("Show Elapsed Timer"), 0, ir, 1, 1)
+    idle_grid.attach(_row_label("Show Elapsed Timer (no media)"), 0, ir, 1, 1)
     idle_grid.attach(idle_elapsed_sw, 1, ir, 1, 1)
-    ir += 1
-    idle_grid.attach(_row_label("Show Ctrl+C Hint"), 0, ir, 1, 1)
-    idle_grid.attach(idle_hint_sw, 1, ir, 1, 1)
     ir += 1
     idle_grid.attach(_row_label("Keep-Awake Refresh (s)"), 0, ir, 1, 1)
     idle_grid.attach(idle_interval_spin, 1, ir, 1, 1)
@@ -3757,7 +3848,6 @@ def run_settings_gui(cfg: AppConfig) -> int:
         new_cfg.idle.show_media = idle_media_sw.get_active()
         new_cfg.idle.show_clock = idle_clock_sw.get_active()
         new_cfg.idle.show_elapsed = idle_elapsed_sw.get_active()
-        new_cfg.idle.show_hint = idle_hint_sw.get_active()
         new_cfg.idle.keep_awake_interval = int(idle_interval_spin.get_value())
 
         if not is_valid_pos_spec(new_cfg.media.x, "x"):
@@ -3826,7 +3916,13 @@ def run_settings_gui(cfg: AppConfig) -> int:
     def _on_idle_now(_btn: Any) -> None:
         if not _on_save(None):
             return
-        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--config", str(cfg.config_path), "--idle"])
+        if not confirm_idle_start_gtk(bundle, parent=win):
+            _set_status("Idle screen cancelled.")
+            return
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--config", str(cfg.config_path), "--idle", "--yes"],
+            stdin=subprocess.DEVNULL,
+        )
         Gtk.main_quit()
 
     save_btn.connect("clicked", _on_save)
@@ -3860,6 +3956,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--idle-message", help="Override status message shown on the idle screen")
     p.add_argument("--idle-bg", help="Override idle screen background hex color (e.g. #0B0D12)")
     p.add_argument("--no-idle-media", action="store_true", help="Hide configured media overlay in idle mode")
+    p.add_argument(
+        "-y", "--yes",
+        action="store_true",
+        help="Skip the confirmation prompt before starting --idle",
+    )
     p.add_argument("--preview", nargs="?", const=-1.0, type=float, metavar="SECONDS", help="Preview overlay without locking")
     p.add_argument("--check", action="store_true", help="Check workstation dependencies and config")
     p.add_argument("--init-config", action="store_true", help="Create default config.ini if missing")
@@ -3980,7 +4081,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.preview is not None:
             print("[pimp_my_lock] --idle and --preview cannot be combined.", file=sys.stderr)
             return 2
-        return run_idle_screen(cfg)
+        return run_idle_screen(cfg, skip_confirm=args.yes)
 
     preview = args.preview is not None
     preview_secs = None if (args.preview is None or args.preview < 0) else args.preview
